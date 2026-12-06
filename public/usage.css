@@ -1,6 +1,6 @@
 /* One shared, compact status row; no standalone action row. */
 .session-meters { display:flex; align-items:center; gap:16px; padding:0 18px; background:var(--bg2); border-bottom:1px solid var(--border); min-width:0; flex:none; }
-.session-meters:not(:has(.ctx-meter:not(.hidden), .usage-open:not([hidden]), .usage-credit-only:not([hidden]), .usage-api:not([hidden]))) { display:none; }
+.session-meters:not(:has(.ctx-meter:not(.hidden), .usage-open:not([hidden]), .usage-credit-only:not([hidden]), .usage-api:not([hidden]), .model-speed-open:not([hidden]))) { display:none; }
 .session-meters:has(.ctx-meter:not(.hidden)):not(:has(.usage-open:not([hidden]), .usage-credit-only:not([hidden]), .usage-api:not([hidden]))) { min-height:34px; }
 .session-meters:has(.usage-credit-only:not([hidden]), .usage-api:not([hidden])):not(:has(.usage-open:not([hidden]))) { min-height:44px; }
 .session-meters:has(.usage-api:not([hidden])) { flex-wrap:wrap; row-gap:4px; }
@@ -64,3 +64,32 @@
 #usage-dialog .usage-tokens { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; font-variant-numeric: tabular-nums; }
 #usage-dialog dd { margin: 0; text-align: right; }
 @media (max-height: 400px) { #usage-dialog header, #usage-dialog footer { padding: 4px 12px; } }
+
+/* Speed is separate from billing: one compact trigger, one read-only dialogue. */
+.model-speed-open { display:inline-flex; align-items:flex-start; flex:none; gap:5px; background:transparent; color:var(--muted); border:0; border-radius:4px; padding:8px 0; min-height:44px; font-size:11px; line-height:var(--meter-line,16px); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.model-speed-open[hidden] { display:none; }
+.model-speed-open:hover { background:transparent; color:var(--text); }
+.model-speed-open strong { color:var(--text); font-weight:600; }
+.model-speed-open:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+#model-speed-dialog { box-sizing:border-box; width:min(540px,calc(100vw - 24px)); max-width:none; max-height:calc(100dvh - 24px); padding:0; overflow:hidden; border:1px solid #55516e; border-radius:16px; background:#1c1f28; color:#ebedf2; box-shadow:0 20px 80px #0008; }
+#model-speed-dialog[open] { display:flex; flex-direction:column; }
+#model-speed-dialog::backdrop { background:#070910b8; }
+#model-speed-dialog header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px 16px; background:#242632; }
+#model-speed-dialog h2 { margin:0; font-size:18px; }
+#model-speed-close { min-height:44px; padding:6px 13px; }
+#model-speed-close:focus-visible { outline:2px solid #c9baff; outline-offset:2px; }
+#model-speed-dialog .model-speed-scroll { overflow:auto; min-height:0; overscroll-behavior:contain; padding:4px 16px 14px; }
+#model-speed-dialog p { margin:10px 0; font-size:13px; line-height:1.45; color:#c2c2d0; }
+#model-speed-results { display:grid; gap:8px; list-style:none; margin:4px 0; padding:0; }
+.model-speed-item { padding:10px; background:#242632; border:1px solid #404350; border-radius:10px; }
+.model-speed-item-top { display:flex; justify-content:space-between; align-items:baseline; gap:12px; }
+.model-speed-name { min-width:0; overflow-wrap:anywhere; font-size:13px; }
+.model-speed-rate { flex:none; color:#cfbaff; font-variant-numeric:tabular-nums; }
+.model-speed-stats { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:5px 8px; font-size:12px; margin:8px 0 0; }
+.model-speed-stats dt { color:#c2c2d0; }
+.model-speed-stats dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+
+.model-speed-live { flex:none; margin-inline-start:auto; white-space:nowrap; font-size:11px; font-variant-numeric:tabular-nums; color:#cfc0ff; }
+.model-speed-live[hidden], #model-speed-stream:empty, .run-status.waiting .model-speed-live { display:none; }
+
+.session-meters:has(.model-speed-open:not([hidden])) { flex-wrap:wrap; }

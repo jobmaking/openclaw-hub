@@ -434,6 +434,7 @@ async function loadAgents() {
   // A per-agent permission change must invalidate the current usage scope, not
   // wait for another selection: HubUsage clears its in-memory photo on mismatch.
   window.HubUsage?.sync();
+  window.HubModelSpeed?.sync();
   // A private account's filtered catalog is not a dedicated single-agent panel.
   // Keep its agent visible, especially in the empty mobile navigation drawer.
   state.singleAgent = r.agents.length === 1 && (state.sessionScopes[r.agents[0].id] || state.sessionScope) !== 'own';
@@ -488,6 +489,7 @@ async function selectAgent(id, restoreKey = null, exact = null) {
   // Al cambiar de agente, volver a la última sesión que abriste con él.
   if (!restoreKey && id !== state.agent) restoreKey = lastByAgent[id] || null;
   window.HubUsage?.reset();
+  window.HubModelSpeed?.reset();
   state.agent = id;
   window.HubSkillReview?.refresh();
   reportedFailed.clear();   // cambiar de agente: resetear notificaciones de fallo
@@ -560,6 +562,7 @@ function showLogin() {
   setWorkHeader(false);
   window.HubActivity?.setArtifactEditor(null);
   window.HubUsage?.reset();
+  window.HubModelSpeed?.reset();
   window.HubVoice?.reset();
   window.HubQueue?.reset();
   $('login-view').classList.remove('hidden');
@@ -579,6 +582,7 @@ $('login-form').addEventListener('submit', async (e) => {
 
 $('btn-logout').addEventListener('click', async () => {
   window.HubUsage?.reset();
+  window.HubModelSpeed?.reset();
   saveDraft();
   window.HubVoice?.reset();
   try {
@@ -719,6 +723,7 @@ function connectWs() {
       state.lastEventByKey[rk(m.agentId, m.sessionKey)] = Date.now();
     }
     if (m.type === 'hello') {
+      window.HubModelSpeed?.reconnect();
       for (const agent of m.agents || []) {
         const current = state.agents.find(item => item.id === agent.id);
         if (current) current.connected = agent.connected;
@@ -737,6 +742,7 @@ function connectWs() {
       scheduleAgentsReload();
       if (!m.agentId || m.agentId === state.agent) scheduleSessionListRefresh(250);
     }
+    else if (m.type === 'model_speed_changed') window.HubModelSpeed?.changed(m);
     else if (m.type === 'models' || m.type === 'agent') loadAgents();
     else if (m.type === 'delta') onDelta(m);
     else if (m.type === 'tool') onToolEvent(m);
@@ -765,6 +771,7 @@ function connectWs() {
     }
   };
   ws.onclose = event => {
+    window.HubModelSpeed?.disconnected();
     window.HubQueue?.connection(false);
     setGw(false);
     window.HubActivity?.connection(false);
@@ -1238,6 +1245,7 @@ function effortLabel(level) {
 
 function renderModels() {
   window.HubUsage?.sync();
+  window.HubModelSpeed?.sync();
   const controls = $('model-controls');
   const a = curAgent();
   controls.classList.toggle('hidden', !supports('modelSettings') || !a || !state.current);
@@ -1717,6 +1725,7 @@ function showNewSessionFailure(message, agent) {
 
 async function selectSession(key, options = {}) {
   window.HubUsage?.reset();
+  window.HubModelSpeed?.reset();
   const agentId = state.agent;
   if (state.current && state.current !== key) saveDraft();
   const navigationVersion = ++chatNavigationVersion;
@@ -1945,6 +1954,7 @@ function focusHistoryAnchor(page, id) {
 function renderEmpty() {
   syncDocuments(true);
   window.HubUsage?.reset();
+  window.HubModelSpeed?.reset();
   window.HubVoice?.reset();
   window.HubQueue?.select(null, null);
   const a = curAgent();
@@ -2245,6 +2255,7 @@ function onPhaseEvent(m) {
 
 // Una herramienta arranca o termina. Solo cuenta si es del turno que estamos viendo.
 function onToolEvent(m) {
+  if (m.phase === 'start') window.HubModelSpeed?.pause(m);
   if (m.agentId !== state.agent || m.sessionKey !== state.current) return;
   if (RUN.runId && m.runId && m.runId !== RUN.runId) return;   // otro turno
   if (!RUN.startedAt) return;                                   // no hay turno activo
@@ -2346,7 +2357,10 @@ function onDelta(m) {
   setRunning(m.agentId, m.sessionKey, true);
   if (m.agentId !== state.agent || m.sessionKey !== state.current) return;
   if (m.runId && !RUN.runId) RUN.runId = m.runId;
-  noteSignal(m.replace ? Math.max(0, (m.deltaText || '').length - state.streamText.length) : (m.deltaText || '').length);
+  const delta = m.deltaText || '';
+  const rewrite = m.replace && !delta.startsWith(state.streamText);
+  window.HubModelSpeed?.delta(m, m.replace ? delta.slice(state.streamText.length) : delta, rewrite);
+  noteSignal(m.replace ? Math.max(0, delta.length - state.streamText.length) : delta.length);
   if (!state.streamBubble) startStreamBubble();
   state.streamText = m.replace ? (m.deltaText || '') : state.streamText + (m.deltaText || '');
   scheduleStreamRender();
@@ -2370,6 +2384,7 @@ function onTerminal(m) {
   if (m.agentId === state.agent && m.sessionKey === state.current && RUN.runId && m.runId && RUN.runId !== m.runId) return;
   window.HubVoice?.terminal(m);
   window.HubUsage?.terminal(m);
+  window.HubModelSpeed?.terminal(m);
   const rkey = rk(m.agentId, m.sessionKey);
   // Deja constancia del cierre en la lista (aunque la sesión no esté abierta)
   // para que "Trabajando" se convierta en "Listo/Detenido/Error" sin abrirla.
@@ -4395,7 +4410,7 @@ function syncChatActions() {
   const more=$('hub-chat-more'), model=$('hub-chat-model'), badge=$('hub-chat-work-count'), nav=$('btn-menu');
   const enabled=$('chat-header').hasAttribute('data-work-header');
   const settings=$('session-overview');
-  const hasModel=enabled&&Boolean(settings.querySelector('.model-summary:not(.hidden),.ctx-meter:not(.hidden),.usage-open:not([hidden])'));
+  const hasModel=enabled&&Boolean(settings.querySelector('.model-summary:not(.hidden),.ctx-meter:not(.hidden),.usage-open:not([hidden]),.model-speed-open:not([hidden])'));
   const review=enabled&&$('hub-chat-skill-slot').querySelector('#btn-skill-review');
   const count=review?Number(review.dataset.count):0;
   const pending=Number.isSafeInteger(count)&&count>0;
@@ -4460,7 +4475,7 @@ $('hub-chat-doc-slot').addEventListener('click',event=>{
       const controls=$('model-controls');
       setOverview(true);
       if(!controls.classList.contains('hidden')){controls.classList.add('expanded');renderModelSummary();}
-      const target=[...overview.querySelectorAll('#model-summary,select,#btn-usage')].filter(node=>!node.disabled&&node.getClientRects().length&&getComputedStyle(node).visibility==='visible');
+      const target=[...overview.querySelectorAll('#model-summary,select,#btn-usage,#btn-model-speed')].filter(node=>!node.disabled&&node.getClientRects().length&&getComputedStyle(node).visibility==='visible');
       const control=target.find(node=>node.matches('select'))||target[0]||$('hub-chat-more');
       if(overview.contains(control))control.scrollIntoView({block:'nearest',inline:'nearest'});
       control.focus({preventScroll:true});schedule();
@@ -4658,6 +4673,7 @@ window.HubActivity?.init({
   },
 });
 installSessionBrowseUI();
+window.HubModelSpeed?.init({ fetch: hubFetch, context: () => ({ user: state.user, agent: state.agent, key: state.current, enabled: curAgent()?.modelSpeedEnabled === true }) });
 window.HubUsage?.init({
   fetch: hubFetch,
   context: () => {

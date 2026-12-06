@@ -1,7 +1,8 @@
 {
-  "sourceCommit": "f8cbd09760a478308b0d24d94b21182a9cda9858",
-  "runtimeVersion": "1.4.20",
+  "sourceCommit": "0b9888d4b272150c05fbcf59052071e7be7f1f09",
+  "runtimeVersion": "1.4.30",
   "desktopVersion": "1.0.8-community.1",
   "edition": "web-and-linux-desktop",
-  "historyIncluded": false
+  "historyIncluded": false,
+  "scope": "model-speed backport onto Community 1.4.20"
 }

@@ -372,7 +372,7 @@ body:has(.app.viewport-fit) #usage-dialog {
   transform: translateX(-50%); margin: 0; max-height: calc(var(--hub-visual-height, 100dvh) - 16px);
 }
 
-.app.viewport-compact:not(:has(.session-overview .model-summary:not(.hidden), .session-overview .ctx-meter:not(.hidden), .session-overview .usage-open:not([hidden]))) .session-overview-toggle { display: none; }
+.app.viewport-compact:not(:has(.session-overview .model-summary:not(.hidden), .session-overview .ctx-meter:not(.hidden), .session-overview .usage-open:not([hidden]), .session-overview .model-speed-open:not([hidden]))) .session-overview-toggle { display: none; }
 
 .app.viewport-fit :is(#btn-attach, #btn-voice, #btn-stop, #btn-send) { min-width: 44px; min-height: 44px; }
 .app.viewport-compact #btn-skill-review[data-count="0"] .hub-sr-badge { display: none; }

@@ -20,6 +20,7 @@ const { createDocuments } = require('./lib/documents');
 const { documentEditor } = require('./lib/document-editor');
 const { VoiceRoutes } = require('./lib/voice-routes');
 const { UserAccess } = require('./lib/user-access');
+const { ModelSpeed, mountModelSpeed } = require('./lib/model-speed');
 const { mountUsageRoutes } = require('./lib/usage-routes');
 const { createPublicTenant } = require('./lib/public-tenant');
 const hubIdentity = require('./lib/hub-identity');
@@ -147,6 +148,7 @@ function parseCookies(req) {
 }
 const authUser = (req) => { const p = verifyCookie(parseCookies(req).hubweb); return p && access.user(p.u) ? p.u : null; };
 
+const modelSpeed = !publicTenant ? new ModelSpeed({ emit: (agentId, sessionKey) => broadcast({ type: 'model_speed_changed', agentId, sessionKey }) }) : null;
 const observability = new GatewayObservability({
   dataDir: DATA_DIR,
   secrets: [...AGENTS.map(agent => agent.token), COOKIE_SECRET],
@@ -499,6 +501,7 @@ class AgentLink {
       for (const { rej } of this.pending.values()) rej(error);
       this.pending.clear();
       if (!this.settingsOnly) {
+        modelSpeed?.disconnect(this.id);
         observability.setConnection(this.id, false, error);
         if (agentBusy.get(this.id) !== 0) {
           agentBusy.set(this.id, 0);
@@ -520,6 +523,26 @@ class AgentLink {
       const p = m.payload || {};
       const key = p.sessionKey || p.question?.sessionKey || p.approval?.sourceSessionKey || p.approval?.request?.sessionKey;
       if (key && !access.inScope(this, key)) return;
+    }
+    if (modelSpeed && m.type === 'event' && this.subs.has(m.payload?.sessionKey)
+        && (!m.payload.agentId || m.payload.agentId === (this.cfg.gatewayAgentId || 'main'))) {
+      if (['agent', 'session.tool', 'chat'].includes(m.event)) modelSpeed.ingest(this.id, m.event, m.payload);
+      // A native transcript event may lose a race with finalization. Recover
+      // only an exact persisted assistant/run match; never guess from text.
+      if (m.event === 'chat' && m.payload.state === 'final' && modelSpeed.claimHistoryRecovery(this.id, m.payload.sessionKey, m.payload.runId)) {
+        const { sessionKey: key, runId } = m.payload, socket = this.ws;
+        this.req('chat.history', { sessionKey: key, agentId: this.cfg.gatewayAgentId || 'main', limit: 6 }, 5000).then(r => {
+          if (!r.ok || socket !== this.ws || !this.connected || !this.authorizedMessageSubs.has(key)) return;
+          const { messages, sessionId } = r.payload || {};
+          if (!Array.isArray(messages)) return;
+          const matched = messages.filter(message => message.role === 'assistant' && message.__openclaw?.runId === runId);
+          if (matched.length === 1) modelSpeed.ingest(this.id, 'session.message', { sessionKey: key, sessionId, runId, message: matched[0] });
+        }).catch(() => {});
+      }
+      if (m.event === 'session.message' && this.authorizedMessageSubs.has(m.payload.sessionKey)) {
+        const runId = m.payload.runId || m.payload.message?.__openclaw?.runId;
+        modelSpeed.ingest(this.id, m.event, { ...m.payload, runId });
+      }
     }
     if (m.type === 'event') {   // diagnóstico: qué eventos manda el gateway de verdad
       if (!this.seenEvents) this.seenEvents = new Set();
@@ -1070,6 +1093,7 @@ mountArtifactRoutes(app, { ...sessionRouteOptions, documents, mediaEnabled: !pub
 require('./lib/work-inbox').mountWorkInbox(app, { enabled: !publicTenant, requireAuth, getLinks: () => [...links.values()], access, documents,
   sessionKind, activityAt: row => activityAt(row), observe: (agent, key) => observability.snapshot(agent, key), dataDir: DATA_DIR });
 mountUsageRoutes(app, { getLink, requireAuth, access, publicTenant });
+mountModelSpeed(app, { getLink, requireAuth, access, publicTenant, modelSpeed });
 voice.mount(app);
 mountSkillReview(app, { getLink, access, publicTenant, originAllowed: browserOriginAllowed });
 
@@ -1279,7 +1303,7 @@ app.get('/api/agents', requireAuth, (req, res) => {
         fileTransport: Array.isArray(a.fileRoots) ? 'mounted' : 'gateway',
         voiceEnabled: !!voice.node(a.id),
         ...(documents.granted(req.user, a.id) ? { documentsEnabled: true } : {}),
-        ...(!publicTenant ? { skillsReviewEnabled: access.canReviewSkills(req.user, a.id), usageEnabled: true } : {}),
+        ...(!publicTenant ? { skillsReviewEnabled: access.canReviewSkills(req.user, a.id), usageEnabled: true, modelSpeedEnabled: true } : {}),
         error: l?.connected ? null : (l?.lastError || null),
         // Agentes con modelo fijado a propósito (decisión del dueño): sin selector
         lockedModel: !!a.lockedModel,
@@ -2012,7 +2036,7 @@ function unsupportedMethod(result, method) {
 
 function broadcast(msg) {
   for (const browser of browsers) {
-    if (msg.type === 'activity' && msg.sessionKey
+    if (['activity', 'model_speed_changed'].includes(msg.type) && msg.sessionKey
         && !(browser.watched && browser.watched.has(msg.sessionKey))) continue;
     if (msg.type === 'agent_activity' && msg.agentId && !access.canAgent(browser.user, msg.agentId)) continue;
     const deliver = () => msg.type === 'async_question' ? sendAsyncQuestion(browser, msg) : browserSend(browser, msg);

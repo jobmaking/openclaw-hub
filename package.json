@@ -1,6 +1,6 @@
 {
   "name": "openclaw-hub",
-  "version": "1.4.20-community.1",
+  "version": "1.4.30-community.1",
   "description": "Self-hosted multi-agent web interface for OpenClaw gateways",
   "main": "server.js",
   "private": true,
@@ -8,7 +8,7 @@
     "express": "^4.21.2",
     "multer": "2.5.0",
     "web-push": "^3.6.7",
-    "ws": "^8.18.0"
+    "ws": "8.23.1"
   },
   "overrides": {
     "body-parser": "1.20.9"

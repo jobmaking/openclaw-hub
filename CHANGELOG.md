@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.30-community.1
+
+- Show estimated visible-text tokens per second while a reply streams. The Velocity dialog also shows verified final usage when the gateway supplies it. No provider credentials, extra model calls, or tracking are needed.
+
+- Update the WebSocket dependency to a patched release.
+
 ## 1.4.20-community.1 — 2026-11-22
 
 - Pinch to zoom a photo on mobile, or use the wheel on desktop and Linux.

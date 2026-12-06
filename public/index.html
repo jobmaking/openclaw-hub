@@ -8,14 +8,14 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Hub">
 <title>Hub · Agentes</title>
-<meta name="hub-ui-version" content="1.4.20-community.1">
+<meta name="hub-ui-version" content="1.4.30-community.1">
 <link rel="stylesheet" href="style.css?v=43">
 <link rel="stylesheet" href="activity.css?v=4">
-<link rel="stylesheet" href="interface.css?v=13">
+<link rel="stylesheet" href="interface.css?v=14">
 <link rel="stylesheet" href="queue.css?v=1">
 <link rel="stylesheet" href="voice.css?v=1">
 <link rel="stylesheet" href="skill-review.css?v=3">
-<link rel="stylesheet" href="usage.css?v=6">
+<link rel="stylesheet" href="usage.css?v=7">
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/hub-v2/favicon-32.png">
 <link rel="icon" type="image/svg+xml" href="/icon.svg?v=2">
 <link rel="apple-touch-icon" sizes="180x180" href="/icons/hub-v2/apple-touch-icon.png">
@@ -117,7 +117,7 @@
     </header>
 
     <div id="session-overview" class="session-overview">
-    <div class="session-meters" aria-label="Contexto y cuota">
+    <div class="session-meters" aria-label="Contexto, cuota y velocidad">
         <div id="ctx-meter" class="ctx-meter hidden" title="Contexto usado">
           <div class="ctx-bar"><div id="ctx-fill"></div></div>
           <span id="ctx-text"></span>
@@ -125,6 +125,7 @@
       <button id="btn-usage" class="usage-open" type="button" aria-haspopup="dialog" aria-label="Ver detalles de cuota y consumo" hidden><span class="usage-caption">Cuota</span><span id="usage-summary">Consultando…</span><span aria-hidden="true">›</span></button>
       <span id="usage-credit-only" class="usage-credit-only" hidden></span>
       <span id="usage-api" class="usage-api" hidden></span>
+      <button id="btn-model-speed" class="model-speed-open" type="button" aria-haspopup="dialog" aria-controls="model-speed-dialog" hidden>Velocidad <strong id="model-speed-inline">Sin datos</strong><span aria-hidden="true">›</span></button>
     </div>
     <div id="session-settings" class="session-settings">
     <div id="model-controls" class="model-controls hidden" role="group" aria-label="Modelo y esfuerzo de esta sesión">
@@ -156,6 +157,7 @@
     <div id="run-status" class="run-status hidden" role="status" aria-live="off">
       <span class="rs-dots"><i></i><i></i><i></i></span>
       <span class="rs-text"></span>
+      <span id="model-speed-live" class="model-speed-live" hidden></span>
     </div>
 
     <!-- Mensajes admitidos que esperan turno: el agente trabaja en el primero -->
@@ -269,8 +271,21 @@
   <div class="usage-scroll"><p id="usage-status" role="status" aria-live="polite"></p><div id="usage-content"></div></div>
   <footer><button id="usage-refresh" type="button">Actualizar</button></footer>
 </dialog>
+<dialog id="model-speed-dialog" aria-labelledby="model-speed-title">
+  <header><h2 id="model-speed-title">Velocidad del modelo</h2><button id="model-speed-close" type="button" autofocus>Cerrar</button></header>
+  <div class="model-speed-scroll">
+    <p id="model-speed-status" role="status" aria-live="polite"></p>
+    <p id="model-speed-stream"></p>
+    <ul id="model-speed-results" aria-label="Velocidad por modelo"></ul>
+    <p>En directo se estima la velocidad del texto visible, sin contar el razonamiento oculto. Si el proveedor entrega todo el texto de golpe, no hay ritmo de llegada que medir.</p>
+    <p>Medición final por modelo: tokens de salida divididos por el tiempo desde que arranca el modelo hasta que termina de responder. Incluye la espera del proveedor; no es la velocidad pura del motor.</p>
+    <p>Se comparan hasta 8 respuestas por modelo de las últimas 24 horas en este chat. No se estiman tokens a partir del texto ni se cuentan turnos con herramientas, reintentos o sin datos suficientes.</p>
+  </div>
+</dialog>
+<script src="stream-pace.js?v=1"></script>
+<script src="model-speed.js?v=2"></script>
 <script src="usage.js?v=6"></script>
-<script src="app.js?v=104"></script>
+<script src="app.js?v=105"></script>
 <script src="skill-review.js?v=5"></script>
 </body>
 </html>
