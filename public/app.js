@@ -2003,7 +2003,7 @@ async function selectSession(key, options = {}) {
       state.streamBubble = liveBubble; state.streamText = liveText;
       renderRich(liveBubble.body, liveText); setBubblePhase();
       box.appendChild(liveBubble.el);
-      if (liveTools) { state.liveTools = liveTools; box.appendChild(liveTools.el); }
+      if (liveTools) { state.liveTools = liveTools; box.appendChild(liveTools.el); liveTools.sync(); }
     } else startStreamBubble();
   }
   for (const job of pendingSends.values()) if (job.agentId === agentId && job.key === key && !job.bubble.el.isConnected) box.appendChild(job.bubble.el);
@@ -2445,18 +2445,82 @@ function toolSummary(entries) {
   return bits.join(' · ');
 }
 
-function renderToolBlock(entries) {
-  const wrap = document.createElement('div');
-  wrap.className = 'tool-block';
-  const head = document.createElement('button');
-  head.className = 'tb-head';
-  head.type = 'button';
-  const icon = document.createElement('span'); icon.className = 'tb-icon'; icon.append(window.HubMarks?.icon('wrench') || '›');
-  const sum = document.createElement('span'); sum.className = 'tb-summary'; sum.textContent = toolSummary(entries);
+// Keep activity in a separate scrollport. Only a deliberate trip back to the
+// end (or the jump button) resumes following; never scroll the whole document.
+let toolPanelId = 0;
+function makeToolPanel(live = false) {
+  const el = document.createElement('div');
+  el.className = live ? 'tool-block live open' : 'tool-block';
+  const bar = document.createElement('div'); bar.className = 'tb-bar';
+  const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'tb-head';
+  const icon = document.createElement('span'); icon.className = 'tb-icon'; icon.setAttribute('aria-hidden', 'true');
+  icon.append(window.HubMarks?.icon('wrench') || '›');
+  const head = document.createElement('span'); head.className = 'tb-summary';
   const chev = document.createElement('span'); chev.className = 'tb-chev'; chev.textContent = '›';
-  head.append(icon, sum, chev);
-  const body = document.createElement('div');
-  body.className = 'tb-body';
+  chev.setAttribute('aria-hidden', 'true'); toggle.append(icon, head, chev);
+  const body = document.createElement('div'); body.className = 'tb-body';
+  body.id = 'tool-panel-' + ++toolPanelId;
+  body.tabIndex = 0; body.setAttribute('role', 'group');
+  body.setAttribute('aria-label', live ? 'Acciones en directo' : 'Historial de herramientas');
+  toggle.setAttribute('aria-controls', body.id);
+  toggle.setAttribute('aria-expanded', String(live));
+  const issues = document.createElement('button'); issues.type = 'button'; issues.className = 'tb-issues';
+  issues.hidden = true; issues.title = 'Ir al último fallo de herramienta';
+  const jump = document.createElement('button'); jump.type = 'button'; jump.className = 'tb-jump';
+  jump.hidden = true; jump.textContent = '↓ Directo'; jump.setAttribute('aria-label', 'Volver al directo');
+  jump.title = 'Volver al directo';
+  bar.append(toggle, issues); if (live) bar.append(jump);
+  el.append(bar, body);
+  let follow = live, savedTop = 0, lastIssue = null, failures = 0;
+  function sync() {
+    if (!el.classList.contains('open') || !body.clientHeight) return;
+    const overflow = body.scrollHeight - body.clientHeight > 1;
+    body.classList.toggle('has-scroll', overflow);
+    if (follow && body.scrollHeight - body.clientHeight - body.scrollTop > 1) body.scrollTop = body.scrollHeight;
+    jump.hidden = !live || follow || !overflow;
+  }
+  function setOpen(open) {
+    if (!open) savedTop = body.scrollTop;
+    el.classList.toggle('open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) { body.scrollTop = savedTop; sync(); }
+    else jump.hidden = true;
+  }
+  toggle.addEventListener('click', () => {
+    setOpen(!el.classList.contains('open'));
+    if (live) scrollBottom();
+  });
+  function noteFailure(line) {
+    if (line.dataset.failed) return;
+    line.dataset.failed = 'true'; lastIssue = line;
+    issues.hidden = false;
+    issues.textContent = ++failures + (failures === 1 ? ' fallo' : ' fallos');
+    issues.setAttribute('aria-label', issues.textContent + ' de herramienta. Ver el último');
+  }
+  issues.addEventListener('click', () => {
+    if (!lastIssue) return;
+    if (!el.classList.contains('open')) { setOpen(true); if (live) scrollBottom(); }
+    body.scrollTop += lastIssue.getBoundingClientRect().top - body.getBoundingClientRect().top;
+    const target = lastIssue.querySelector('button') || body;
+    target.focus({preventScroll:true});
+    readPosition();
+  });
+  function readPosition() {
+    if (!live || !body.clientHeight) return;
+    follow = body.scrollHeight - body.clientHeight - body.scrollTop <= 2;
+    jump.hidden = follow;
+  }
+  body.addEventListener('scroll', readPosition, {passive:true});
+  jump.addEventListener('click', () => {
+    body.focus({preventScroll:true}); follow = true; sync();
+  });
+  return {el, head, body, sync, noteFailure};
+}
+
+function renderToolBlock(entries) {
+  const {el:wrap, head, body, noteFailure} = makeToolPanel();
+  head.textContent = toolSummary(entries);
+;
   for (const e of entries) {
     const call = e.call || { name: (e.result && e.result.name) || 'tool', args: {} };
     const line = document.createElement('div');
@@ -2475,9 +2539,8 @@ function renderToolBlock(entries) {
     }
     line.title = ((e.result && e.result.preview) || toolPreview(call)).slice(0, 500);
     body.appendChild(line);
+    if (e.result?.isError) noteFailure(line);
   }
-  head.addEventListener('click', () => wrap.classList.toggle('open'));
-  wrap.append(head, body);
   return wrap;
 }
 
@@ -2875,13 +2938,24 @@ async function readLiveHistory(job, version) {
     || page.totalMessages !== (result.totalMessages ?? null);
   if (!changed) return !deliveredFinals.size && (!job.retryUnchanged || job.attempt > 0);
   const wasPinned = state.pinned, scrollTop = box.scrollTop;
-  const expanded = new Map([...box.querySelectorAll('.tool-block')].map((block, index) => [block.dataset.historyKey || String(index), block.classList.contains('open')]));
+  const expanded = new Map();
+  if (!transcriptChanged) for (const block of box.querySelectorAll('.tool-block.open:not(.live)')) {
+    if (block.dataset.historyKey) expanded.set(block.dataset.historyKey, block.querySelector('.tb-body').scrollTop);
+  }
   if (page) rememberHistoryPage(page, result, false);
   syncAsyncHistory(agent, key, result);
   renderHistorySequence(box, page?.messages || result.messages);
   restoreDeliveredFinals(box, result.messages, transcriptChanged);
   for (const job of pendingSends.values()) if (job.agentId === agent && job.key === key && !job.bubble.el.isConnected) box.appendChild(job.bubble.el);
-  [...box.querySelectorAll('.tool-block')].forEach((block, index) => block.classList.toggle('open', !!expanded.get(block.dataset.historyKey || String(index))));
+  for (const block of box.querySelectorAll('.tool-block:not(.live)')) {
+    const top = expanded.get(block.dataset.historyKey);
+    if (top == null) continue;
+    block.classList.add('open');
+    block.querySelector('.tb-head').setAttribute('aria-expanded', 'true');
+    const body = block.querySelector('.tb-body');
+    body.scrollTop = top;
+    body.classList.toggle('has-scroll', body.scrollHeight > body.clientHeight + 1);
+  }
   if (page) renderHistoryPager(page);
   if (wasPinned) scrollBottom(true);
   else { box.scrollTop = scrollTop; state.pinned = false; }
@@ -3014,21 +3088,22 @@ function startStreamBubble() {
   $('messages').appendChild(state.streamBubble.el);
   // Bloque en vivo de herramientas: se rellena con los eventos tool del WS
   // (lo que el agente hace, en tiempo real, como en OpenClaw UI).
-  const tb = document.createElement('div');
-  tb.className = 'tool-block live open';
-  const head = document.createElement('div');
-  head.className = 'tb-head';
-  head.innerHTML = '<span class="tb-icon" aria-hidden="true">›</span><span class="tb-summary">Trabajando…</span>';
-  const body = document.createElement('div');
-  body.className = 'tb-body';
-  tb.append(head, body);
-  tb.style.display = 'none';   // solo visible cuando haya herramientas
-  state.liveTools = { el: tb, body, head: head.querySelector('.tb-summary'), lines: new Map(), count: 0 };
+  const panel = makeToolPanel(true);
+  const tb = panel.el;
+  tb.style.display = 'none';
+  state.liveTools = { ...panel, lines: new Map(), count: 0 };
   $('messages').appendChild(tb);
   scrollBottom();
 }
 
 // Una herramienta arranca/actualiza/termina en el turno en vivo.
+function refreshToolCount(panel) {
+  const running = [...panel.lines.values()].filter(rec => rec.el.classList.contains('running')).length;
+  const count = panel.count + (panel.count === 1 ? ' acción' : ' acciones');
+  panel.head.textContent = count + (running ? ' · ' + running + ' en curso' : '');
+  panel.head.title = panel.head.textContent;
+}
+
 function liveToolEvent(m) {
   const lt = state.liveTools;
   if (!lt) return;
@@ -3048,7 +3123,8 @@ function liveToolEvent(m) {
     lt.body.appendChild(line);
     lt.lines.set(key, { el: line, tool: m.toolName, st, prev });
     lt.el.style.display = '';
-    lt.head.textContent = lt.count + (lt.count === 1 ? ' herramienta' : ' herramientas') + ' · ' + [...lt.lines.values()].filter(item => item.el.classList.contains('running')).length + ' en curso';
+    lt.sync();
+    refreshToolCount(lt);
     scrollBottom();
   } else {
     let rec = m.callId ? lt.lines.get(m.callId) : null;
@@ -3064,12 +3140,14 @@ function liveToolEvent(m) {
       const ok = m.ok !== false && !m.error;
       rec.st.textContent = ok ? '✓' : '✗';
       rec.st.classList.toggle('err', !ok);
+      if (!ok) lt.noteFailure(rec.el);
       if (m.error) rec.el.title = m.error;
       if (m.diagnostic && !rec.el.querySelector('.ha-tool-diagnostic')) {
         const details = document.createElement('button'); details.className = 'ha-button ha-tool-diagnostic'; details.type = 'button'; details.textContent = 'Ver error completo';
         details.addEventListener('click', () => { window.HubActivity?.reportError(m.diagnostic, m); window.HubActivity?.openDiagnostics(); }); rec.el.append(details);
+        lt.sync();
       }
-      lt.head.textContent = lt.count + (lt.count === 1 ? ' herramienta' : ' herramientas') + ' · ' + [...lt.lines.values()].filter(item => item.el.classList.contains('running')).length + ' en curso';
+      refreshToolCount(lt);
     }
   }
 }
@@ -4792,6 +4870,16 @@ for(const type of ['gesturestart','gesturechange'])document.addEventListener(typ
   if(event.cancelable&&!$('app').classList.contains('hidden'))event.preventDefault();
 },{passive:false});
 
+// Base the cap on the actual chat area, including mobile keyboard resizing.
+if (window.ResizeObserver) {
+  new ResizeObserver(([entry]) => {
+    const height = entry.contentRect.height;
+    if (height <= 0) return;
+    const rows = Math.max(1, Math.min(4, Math.floor((height * .36 - 42) / 32)));
+    entry.target.style.setProperty('--tb-room', rows * 32 + 'px');
+    if (state.liveTools) { state.liveTools.sync(); scrollBottom(); }
+  }).observe($('messages'));
+}
 function scrollBottom(force) {
   const box = $('messages');
   if (!force && !state.pinned) return;   // el usuario subió a leer/seleccionar: no lo movemos

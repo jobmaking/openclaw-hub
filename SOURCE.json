@@ -1,6 +1,6 @@
 {
-  "sourceCommit": "27317f19c7beff91f807168054f8b3a438172b18",
-  "runtimeVersion": "1.10.3",
+  "sourceCommit": "282e7d8b378340fe2b2c18a8f8b23587077e4702",
+  "runtimeVersion": "1.10.4",
   "desktopVersion": "1.1.1-community.1",
   "edition": "web-and-linux-desktop",
   "historyIncluded": false,
