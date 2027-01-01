@@ -1,0 +1,34 @@
+{
+  "id": "hub-agenda",
+  "name": "HUB · Recordatorios",
+  "description": "Private reminders for the current authenticated HUB conversation.",
+  "contracts": {
+    "tools": [
+      "hub_reminder"
+    ]
+  },
+  "toolMetadata": {
+    "hub_reminder": {
+      "description": "Manage HUB reminders for this chat."
+    }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "endpoint",
+      "agents"
+    ],
+    "properties": {
+      "endpoint": {
+        "type": "string"
+      },
+      "agents": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

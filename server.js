@@ -19,9 +19,11 @@ const { mountArtifactRoutes } = require('./lib/artifact-routes');
 const { createDocuments } = require('./lib/documents');
 const { documentEditor } = require('./lib/document-editor');
 const { VoiceRoutes } = require('./lib/voice-routes');
+const { TalkRoutes } = require('./lib/talk-routes');
 const { UserAccess } = require('./lib/user-access');
-const { ModelSpeed, mountModelSpeed } = require('./lib/model-speed');
 const { mountUsageRoutes } = require('./lib/usage-routes');
+const { estimate: estimateTextUnits } = require('./public/stream-pace');
+const { ModelSpeed, mountModelSpeed } = require('./lib/model-speed');
 const { createPublicTenant } = require('./lib/public-tenant');
 const hubIdentity = require('./lib/hub-identity');
 const { mountSkillReview, SKILL_REVIEW_ROUTES } = require('./lib/skill-review');
@@ -111,6 +113,7 @@ for (const u of USERS) if (u.p && !u.pw) { u.pw = hashPassword(String(u.p)); del
 if (migrated) { saveUsers(USERS); console.log(`[hub] ${migrated} password(s) migradas a hash`); }
 const access = new UserAccess({ dataDir: DATA_DIR, users: () => USERS,
   ...(publicTenant ? { keyAllowed: publicTenant.validKey } : {}) });
+const managedSession = () => false;
 
 const COOKIE_SECRET = (function loadCookieSecret() {
   const f = path.join(DATA_DIR, 'cookie.secret');
@@ -159,6 +162,7 @@ const observability = new GatewayObservability({
 // Cliente de gateway (uno por agente)
 // ---------------------------------------------------------------------------
 const b64u = (b) => Buffer.from(b).toString('base64url');
+const MODEL_CATALOG_INTERVAL_MS = 60_000;
 
 class AgentLink {
   constructor(cfg, settingsOnly = false) {
@@ -174,6 +178,11 @@ class AgentLink {
     this.backoff = 1000;
     this.lastError = null;
     this.models = [];
+    this.modelsSignature = '[]';
+    this.modelsRevision = 0;
+    this.modelsRead = null;
+    this.modelsTimer = null;
+    this.modelsDebounce = null;
     this.sessionsCache = { at: 0, rows: [] };
     this.subs = new Set();   // sessionKeys suscritas a eventos de sesión (session.tool/observer)
     this.authorizedMessageSubs = new Set(); // successful native per-session authorization
@@ -491,6 +500,9 @@ class AgentLink {
     ws.on('close', (closeCode, reason) => {
       if (this.connected) console.log(`[${this.id}] desconectado`);
       this.connected = false;
+      clearInterval(this.modelsTimer);
+      clearTimeout(this.modelsDebounce);
+      this.modelsTimer = this.modelsDebounce = this.modelsRead = null;
       this.authorizedMessageSubs.clear();
       this.asyncQuestionRecovered.clear();
       const error = Object.assign(new Error(this.lastError || 'Gateway desconectado; no se conoce el resultado de operaciones en curso'), {
@@ -525,14 +537,15 @@ class AgentLink {
       if (key && !access.inScope(this, key)) return;
     }
     if (modelSpeed && m.type === 'event' && this.subs.has(m.payload?.sessionKey)
-        && (!m.payload.agentId || m.payload.agentId === (this.cfg.gatewayAgentId || 'main'))) {
+        && (!m.payload.agentId || m.payload.agentId === (this.cfg.gatewayAgentId || 'main'))
+        && !managedSession(this, m.payload.sessionKey)) {
       if (['agent', 'session.tool', 'chat'].includes(m.event)) modelSpeed.ingest(this.id, m.event, m.payload);
       // A native transcript event may lose a race with finalization. Recover
       // only an exact persisted assistant/run match; never guess from text.
       if (m.event === 'chat' && m.payload.state === 'final' && modelSpeed.claimHistoryRecovery(this.id, m.payload.sessionKey, m.payload.runId)) {
         const { sessionKey: key, runId } = m.payload, socket = this.ws;
         this.req('chat.history', { sessionKey: key, agentId: this.cfg.gatewayAgentId || 'main', limit: 6 }, 5000).then(r => {
-          if (!r.ok || socket !== this.ws || !this.connected || !this.authorizedMessageSubs.has(key)) return;
+          if (!r.ok || socket !== this.ws || !this.connected || !this.authorizedMessageSubs.has(key) || managedSession(this, key)) return;
           const { messages, sessionId } = r.payload || {};
           if (!Array.isArray(messages)) return;
           const matched = messages.filter(message => message.role === 'assistant' && message.__openclaw?.runId === runId);
@@ -602,6 +615,9 @@ class AgentLink {
       onQuestionEvent(this.id, { phase: 'resolved', question: m.payload });
     } else if (m.type === 'event' && m.event === 'session.approval') {
       onApprovalEvent(this.id, m.payload);
+    } else if (m.type === 'event' && (m.event === 'config.changed' ||
+      (m.event === 'chat.metadata.changed' && (m.payload?.modelSelectionChanged === true || m.payload?.modelCatalogChanged !== false)))) {
+      this.invalidateModels(m.payload?.modelSelectionChanged === true);
     } else if (m.type === 'event' && m.event === 'sessions.changed') {
       this.sessionsCache.at = 0;
       scheduleActivityRefresh(this.id);
@@ -623,11 +639,20 @@ class AgentLink {
 
   notifyArtifactsChanged(payload) {
     const key = payload?.sessionKey;
-    if (typeof key !== 'string' || !this.subs.has(key)) return;
-    broadcast({ type: 'artifacts_changed', agentId: this.id, sessionKey: key,
+    if (typeof key !== 'string' || !key) return;
+    const message = { type: 'artifacts_changed', agentId: this.id, sessionKey: key,
       ...(typeof payload.messageId === 'string' ? { messageId: payload.messageId } : {}),
       ...(typeof payload.runId === 'string' ? { runId: payload.runId } : {}),
-    });
+    };
+    if (this.subs.has(key)) return broadcast(message);
+    // Auto-subscribing other runs can evict an open conversation from the
+    // link-wide cache. The browser's last authorized watch still needs this
+    // metadata-only hint. Keep all normal delivery and ownership guards.
+    if (publicTenant || (payload.agentId && payload.agentId !== (this.cfg.gatewayAgentId || 'main'))) return;
+    for (const browser of browsers) {
+      const watch = browser.openChatWatch;
+      if (watch?.authorized && watch.link === this && watch.key === key) browserSend(browser, message);
+    }
   }
 
   sendConnect(nonce) {
@@ -699,17 +724,62 @@ class AgentLink {
     this.pullQuestions();
     this.pullApprovals();
     if (publicTenant) return;
-    try {
-      let r = await this.req('models.list', { view: 'configured' }, 15000);
-      // Older gateways do not accept the configured-view parameter.
-      if (!r.ok && r.error?.code === 'INVALID_REQUEST' && /view|additional propert/i.test(r.error?.message || '')) {
-        r = await this.req('models.list', {}, 15000);
+    this.refreshModels();
+    // Quota recovery/cooldowns can expire without a Gateway event or a new chat.
+    this.modelsTimer = setInterval(() => this.refreshModels(), MODEL_CATALOG_INTERVAL_MS);
+    this.modelsTimer.unref();
+  }
+
+  invalidateModels(selectionChanged) {
+    if (!this.connected || publicTenant || this.settingsOnly) return;
+    this.modelsRevision++;
+    if (selectionChanged) this.setModels([]);
+    if (this.modelsDebounce) return;
+    this.modelsDebounce = setTimeout(() => {
+      this.modelsDebounce = null;
+      this.refreshModels();
+    }, 250);
+    this.modelsDebounce.unref();
+  }
+
+  setModels(rows) {
+    const signature = JSON.stringify(rows.map(modelChoice));
+    if (signature === this.modelsSignature) return;
+    this.modelsSignature = signature;
+    this.models = rows;
+    if (!this.cfg.lockedModel) broadcast({ type: 'models', agentId: this.id });
+  }
+
+  refreshModels() {
+    if (!this.connected || publicTenant || this.settingsOnly || this.modelsRead || this.modelsDebounce) return;
+    const connection = this.ws;
+    const revision = this.modelsRevision;
+    const read = this.modelsRead = {};
+    const current = () => this.connected && this.ws === connection && this.modelsRevision === revision;
+    void (async () => {
+      try {
+        const scope = this.cfg.gatewayAgentId ? { agentId: this.cfg.gatewayAgentId } : {};
+        let result = await this.req('models.list', { view: 'configured', ...scope }, 15000);
+        // Older gateways do not accept the view parameter. Never drop an
+        // explicit agent scope or request the unfiltered discovery catalog.
+        if (current() && !result.ok && result.error?.code === 'INVALID_REQUEST' &&
+            /\bview\b|additional propert/i.test(result.error?.message || '')) {
+          result = await this.req('models.list', scope, 15000);
+        }
+        const rows = result.payload?.models;
+        if (!current() || !result.ok || !Array.isArray(rows) ||
+            !rows.every(row => typeof row?.id === 'string' && row.id.trim())) return;
+        // A successful empty catalog is authoritative. Keep the last snapshot
+        // only on read failure; do not resurrect rows the Gateway has removed.
+        // Availability may be temporary. Keep the row and display its state.
+        this.setModels(rows);
+      } catch { /* Retry on the next passive read; never erase on transport errors. */ }
+      finally {
+        if (this.modelsRead !== read) return;
+        this.modelsRead = null;
+        if (this.modelsRevision !== revision && !this.modelsDebounce) this.refreshModels();
       }
-      if (r.ok) {
-        this.models = (r.payload?.models || []).filter(x => x.available !== false);
-        broadcast({ type: 'models', agentId: this.id });
-      }
-    } catch {}
+    })();
   }
 
   onConnectError(m) {
@@ -780,7 +850,7 @@ class AgentLink {
     // Sin esto, si el navegador no mandó el 'watch' (p. ej. perdió el send con el
     // socket CONNECTING, o la suscripción se desalojó por el tope de 20), el
     // 'final' no llega al panel y la barra se queda "trabajando" para siempre.
-    for (const row of rows) if (row && row.hasActiveRun && row.key) this.ensureSub(row.key);
+    for (const row of rows) if (row && row.hasActiveRun && row.key && !managedSession(this, row.key)) this.ensureSub(row.key);
     observability.reconcileRows(this.id, rows, activityRevisions);
     return rows;
   }
@@ -815,7 +885,7 @@ async function refreshAgentActivity(agentId) {
   if (!link || !link.connected) return;
   let rows;
   try { rows = await link.sessions(); } catch { return; }
-  const working = rows.filter(row => row?.hasActiveRun).length;
+  const working = rows.filter(row => row?.hasActiveRun && !managedSession(link, row.key)).length;
   const previous = agentBusy.has(agentId) ? agentBusy.get(agentId) : -1;
   if (previous === working) return;
   agentBusy.set(agentId, working);
@@ -1027,15 +1097,23 @@ app.use('/api', async (req, res, next) => {
   if (['/login', '/logout', '/me', '/branding'].includes(route)) return next();
   const user = authUser(req);
   if (!user) return res.status(401).json({ error: 'auth required' });
+  // A tab can outlive a change of login in another tab. The authenticated
+  // cookie is authoritative; the optional expectation can only deny access.
+  const expectedAccount = req.get('x-hub-account');
+  if (expectedAccount !== undefined && expectedAccount !== encodeURIComponent(user)) {
+    return res.status(409).json({error:'La cuenta ha cambiado. Recarga el HUB.', code:'ACCOUNT_CHANGED'});
+  }
   req.user = user;
   const deny = () => res.status(403).json({ error: 'No tienes acceso a esta conversación o agente', code: 'FORBIDDEN' });
   try {
     if (['/agents', '/push-key', '/push-sub', '/upload'].includes(route)) return next();
     // The documents router authenticates the exact user, agent and transcript for every operation.
+    if (route === '/projects' || route.startsWith('/projects/')) return !publicTenant ? next() : deny();
     if (route === '/documents' || route.startsWith('/documents/')) return !publicTenant ? next() : deny();
     // The work inbox enumerates all admitted links itself before querying any session.
+    if (route === '/agenda') return !publicTenant && agenda.enabled(user) ? next() : deny();
     if (route === '/work-inbox' || route === '/work-inbox/track' || route === '/work-inbox/session') return !publicTenant ? next() : deny();
-    const source = ['GET', 'HEAD', 'DELETE'].includes(req.method) || route === '/voice/transcribe' ? req.query : (req.body || {});
+    const source = ['GET', 'HEAD', 'DELETE'].includes(req.method) || ['/voice/transcribe', '/talk/offer', '/talk/close'].includes(route) ? req.query : (req.body || {});
     if (route === '/files' && String(source.path || '').startsWith('uploads/')) {
       const id = String(source.path).slice('uploads/'.length);
       return access.canUpload(user, uploadMetadata(id)) && /^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,199}$/.test(id) ? next() : deny();
@@ -1078,6 +1156,7 @@ function apiError(res, response, fallback, status = 502) {
 }
 
 const sessionRouteOptions = { getLink, requireAuth, agents: AGENTS, normalizeContent, toolResultPreview,
+  agendaReceipt: (agent,key,text,viewer)=>agenda.turns?.receipt(agent,key,text,viewer) ?? text,
   authorizeSession: (req, link, key) => access.authorize(req.user, link, key),
   senderName: user => access.user(user)?.name || user,
   searchSessionKeys: async (req, link) => access.isolationEnabled(link.id) ? (await link.sessions(true)).filter(row => access.canKnown(req.user, link, row.key)).map(row => row.key) : null,
@@ -1089,14 +1168,21 @@ mountSessionBrowse(app, sessionRouteOptions);
 mountMessageQueue(app, sessionRouteOptions);
 const documents = createDocuments({ dataDir: DATA_DIR, publicTenant, getLink, access, originAllowed: browserOriginAllowed, editor: documentEditor });
 if (!publicTenant) documents.mount(app, requireAuth);
-mountArtifactRoutes(app, { ...sessionRouteOptions, documents, mediaEnabled: !publicTenant });
+mountArtifactRoutes(app, { ...sessionRouteOptions, documents, mediaEnabled: !publicTenant, htmlEnabled: !publicTenant });
+const agenda = require('./lib/agenda').mountAgenda(app, { dataDir: DATA_DIR, publicTenant, access, requireAuth, getLink, sessionKind,
+  users: () => USERS, sendPush: pushNotify, hasPush: user => NOTIFY_CFG.enabled !== false && !!loadSubs()[user]?.length });
 require('./lib/work-inbox').mountWorkInbox(app, { enabled: !publicTenant, requireAuth, getLinks: () => [...links.values()], access, documents,
   sessionKind, activityAt: row => activityAt(row), observe: (agent, key) => observability.snapshot(agent, key), dataDir: DATA_DIR });
+if (!publicTenant) require('./lib/hub-projects').mountProjects(app, {
+  dataDir: DATA_DIR, requireAuth, access, getLink, documents, sessionKind,
+  activityAt: row => activityAt(row), originAllowed: browserOriginAllowed, publicTenant,
+});
 mountUsageRoutes(app, { getLink, requireAuth, access, publicTenant });
 mountModelSpeed(app, { getLink, requireAuth, access, publicTenant, modelSpeed });
 voice.mount(app);
-mountSkillReview(app, { getLink, access, publicTenant, originAllowed: browserOriginAllowed });
-
+if (!publicTenant) new TalkRoutes(sessionRouteOptions).mount(app);
+mountSkillReview(app, { getLink, access, publicTenant, originAllowed: browserOriginAllowed,
+  dataDir: DATA_DIR, getLinks: () => [...links.values()] });
 const loginFails = new Map();
 const tooMany = (ip) => {
   const e = loginFails.get(ip);
@@ -1135,7 +1221,7 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/me', (req, res) => {
   const user = authUser(req), entry = access.user(user);
-  res.json({ user, sessionScope: entry?.sessionScope || 'shared', sessionScopes: entry?.sessionScopes || {}, legacyStorageOwner: entry?.legacyStorageOwner === true || USERS.length === 1 && !access.privateOnly(user) });
+  res.json({ user, ...(user && agenda.enabled(user) ? { agenda: true } : {}), sessionScope: entry?.sessionScope || 'shared', sessionScopes: entry?.sessionScopes || {}, legacyStorageOwner: entry?.legacyStorageOwner === true || USERS.length === 1 && !access.privateOnly(user) });
 });
 
 // ---------------------------------------------------------------------------
@@ -1253,6 +1339,18 @@ function thinkingLevels(value) {
   });
 }
 
+function modelChoice(m) {
+  return {
+    id: m.id, name: m.name || m.id, provider: m.provider,
+    ref: modelRef(m.provider, m.id),
+    alias: m.alias || null, contextWindow: m.contextWindow || null,
+    thinkingLevels: thinkingLevels(m.thinkingLevels),
+    thinkingDefault: m.thinkingDefault ?? null,
+    ...(m.available === false ? { available: false } : {}),
+    ...(m.manualSelectionAllowed === false ? { manualSelectionAllowed: false } : {}),
+  };
+}
+
 function sessionSettings(link, row) {
   let provider = row.modelProvider || null;
   let ref = modelRef(provider, row.model);
@@ -1272,6 +1370,10 @@ function sessionSettings(link, row) {
     thinkingLevel: row.thinkingLevel ?? null,
     thinkingDefault: row.thinkingDefault ?? catalog?.thinkingDefault ?? null,
     thinkingLevels: thinkingLevels(row.thinkingLevels) ?? thinkingLevels(catalog?.thinkingLevels),
+    // These are the Gateway's current-context counters, not accumulated usage.
+    // Older Gateways can omit the freshness flag. An explicit false invalidates the count.
+    totalTokens: row.totalTokensFresh !== false && Number.isSafeInteger(row.totalTokens) && row.totalTokens >= 0 ? row.totalTokens : null,
+    contextWindowTokens: [row.contextTokens, catalog?.contextWindow].find(n => Number.isSafeInteger(n) && n > 0) ?? null,
   };
 }
 
@@ -1282,6 +1384,7 @@ async function describeSettings(link, key) {
   return sessionSettings(link, result.payload.session);
 }
 
+const {agentDesign} = require('./lib/agent-design');
 // Agentes + estado + catálogo de modelos
 app.get('/api/agents', requireAuth, (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -1297,6 +1400,7 @@ app.get('/api/agents', requireAuth, (req, res) => {
       if (l?.connected && !agentBusy.has(a.id)) scheduleActivityRefresh(a.id, 0);
       return {
         id: a.id, name: a.name || a.id, emoji: a.emoji || '🤖',
+        ...(!publicTenant ? {visual:agentDesign(a.id)} : {}),
         role: a.role || '',
         connected: !!l?.connected,
         working,
@@ -1308,13 +1412,7 @@ app.get('/api/agents', requireAuth, (req, res) => {
         // Agentes con modelo fijado a propósito (decisión del dueño): sin selector
         lockedModel: !!a.lockedModel,
         modelNote: a.modelNote || null,
-        models: a.lockedModel ? [] : (l?.models || []).map(m => ({
-          id: m.id, name: m.name || m.id, provider: m.provider,
-          ref: modelRef(m.provider, m.id),
-          alias: m.alias || null, contextWindow: m.contextWindow || null,
-          thinkingLevels: thinkingLevels(m.thinkingLevels),
-          thinkingDefault: m.thinkingDefault ?? null,
-        })),
+        models: a.lockedModel ? [] : (l?.models || []).filter(m => m.manualSelectionAllowed !== false).map(modelChoice),
       };
     }),
   });
@@ -1393,7 +1491,7 @@ async function attachSnippets(l, rows) {
     if (!p || !p.key) continue;
     const items = Array.isArray(p.items) ? p.items : [];
     const usable = (i) => {
-      const t = hubIdentity.strip(String(i?.text || '')).replace(/\s+/g, ' ').trim();
+      const t = hubIdentity.excerpt(i?.text).replace(/\s+/g, ' ').trim();
       if (t.length < 8) return null;
       // Ruido interno: no identifica nada de la sesión
       if (/^\[(OpenClaw heartbeat|Subagent Task|openclaw)/i.test(t)) return null;
@@ -1448,8 +1546,24 @@ app.get('/api/sessions', requireAuth, async (req, res) => {
       r, kind: kindOf.get(r.key), chain: lineage(r, byKey),
     }));
     const isMain = (x) => x.kind === 'session' || (x.kind === 'subagent' && nestedInPanel(x));
-    const own = info.filter(isMain);
+    const panel = info.filter(isMain);
+    const own = panel;
     const central = [];
+    if (req.query.titleQuery !== undefined) {
+      if (publicTenant) return res.status(403).json({ error: 'No disponible' });
+      const term = req.query.titleQuery;
+      if (typeof term !== 'string' || !term.trim() || term.length > 180) return res.status(400).json({ error: 'Búsqueda inválida' });
+      // Match the permitted roster *before* pagination. Do not fetch histories
+      // or snippets; visible content is handled separately by session-search.
+      const fold = value => String(value).normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+      const query = fold(term.trim());
+      const matches = panel.map(x => ({ key:x.r.key, label:String(x.r.label || x.r.displayName || ''),
+        updatedAt:activityAt(x.r), source:'HUB' }))
+        .filter(row => fold(row.label).includes(query) && !/HUB_AGENDA:|\[HUB\s*·\s*Recordatorios|Work\s*·\s*Recordatorios\s*:/iu.test(row.label))
+        .sort((a,b) => b.updatedAt - a.updatedAt);
+      res.set('Cache-Control','private, no-store');
+      return res.json({ sessions:matches.slice(0,40), truncated:matches.length > 40 });
+    }
     const others = info.filter(x => !isMain(x));
     // Profundidad visible: cuántos ancestros están en la vista (0 = raíz)
     const visibleDepth = (x) => {
@@ -1517,8 +1631,6 @@ app.get('/api/sessions', requireAuth, async (req, res) => {
           hasActiveRun: !!r.hasActiveRun,
           lastRunFailed: r.status === 'failed' || !!r.abortedLastRun,
           ...sessionSettings(l, r),
-          totalTokens: r.totalTokens ?? null,
-          contextWindowTokens: r.contextTokens ?? null,
         };
       }),
     });
@@ -1676,7 +1788,8 @@ app.get('/api/history', requireAuth, async (req, res) => {
     }
     const messages = (r.payload?.messages || []).map(m => {
       const { text: rawText, tools } = normalizeContent(m.content);
-      const text = m.role === 'user' ? hubIdentity.strip(rawText) : rawText;
+      const text = m.role === 'user' ? hubIdentity.strip(rawText) : m.role==='assistant'
+        ? (agenda.turns?.receipt(l.id,String(req.query.key||''),rawText,req.user) ?? rawText) : rawText;
       const identity = transcriptIdentity(m);
       // toolResult: no es texto de chat; se sirve como entrada de herramienta
       // (nombre, error y preview corta) para pintarlo en el bloque plegable.
@@ -1933,7 +2046,7 @@ let PANEL_VERSION = 'desconocida';
 try { PANEL_VERSION = fs.readFileSync(path.join(__dirname, 'VERSION'), 'utf8').trim() || 'desconocida'; } catch {}
 
 app.get('/api/branding', (req, res) => res.json({ ...BRANDING, version: PANEL_VERSION,
-    capabilities: publicTenant ? publicTenant.capabilities : { workInbox: true, artifactMedia: true } }));
+    capabilities: publicTenant ? publicTenant.capabilities : { workInbox: true, artifactMedia: true, artifactHtml: true } }));
 app.get('/manifest.webmanifest', (req, res) => {
   res.setHeader('Content-Type', 'application/manifest+json');
   res.setHeader('Cache-Control', 'no-cache');
@@ -2034,12 +2147,12 @@ function unsupportedMethod(result, method) {
     /\b(?:unknown|unsupported|unrecognized)\s+(?:rpc\s+)?method\b|\bmethod\b.{0,80}\b(?:not found|not supported|not implemented)\b/i.test(error.message || '');
 }
 
-function broadcast(msg) {
+function broadcast(msg, project) {
   for (const browser of browsers) {
-    if (['activity', 'model_speed_changed'].includes(msg.type) && msg.sessionKey
+    if (['activity', 'model_speed_changed', 'model_speed_reasoning'].includes(msg.type) && msg.sessionKey
         && !(browser.watched && browser.watched.has(msg.sessionKey))) continue;
-    if (msg.type === 'agent_activity' && msg.agentId && !access.canAgent(browser.user, msg.agentId)) continue;
-    const deliver = () => msg.type === 'async_question' ? sendAsyncQuestion(browser, msg) : browserSend(browser, msg);
+    if (['agent_activity', 'models'].includes(msg.type) && msg.agentId && !access.canAgent(browser.user, msg.agentId)) continue;
+    const deliver = () => msg.type === 'async_question' ? sendAsyncQuestion(browser, msg) : browserSend(browser, project ? project(browser.user,msg) : msg);
     if (msg.sessionKey && !messageAllowed(browser.user, msg)) {
       access.authorize(browser.user, getLink(msg.agentId), msg.sessionKey).then(allowed => { if (allowed) deliver(); }).catch(() => {});
     } else deliver();
@@ -2063,15 +2176,34 @@ function onChatEvent(agentId, p) {
           broadcast({ type: 'sessions', agentId });
           return;
         }
+        if (agenda.turns?.waiting(agentId,p) && result.payload?.sessionInfo?.hasActiveRun === false) {
+          const exact=(result.payload.messages||[]).filter(m=>m.role==='assistant' && m.__openclaw?.runId===p.runId);
+          if(exact.length===1 && result.payload.sessionId && normalizeContent(exact[0].content).text?.includes('HUB_AGENDA:')) {
+            onChatEvent(agentId,{...p,sessionId:result.payload.sessionId,message:exact[0],terminalVerified:true});return;
+          }
+        }
         publishChatEvent(agentId, { ...p, terminalVerified: result.payload?.sessionInfo?.hasActiveRun === false });
       }).catch(() => broadcast({ type: 'queue_changed', agentId, sessionKey: p.sessionKey }));
+      return;
+    }
+  }
+  if (agenda.turns && ['final','aborted','error'].includes(p.state)) {
+    const text=normalizeContent(p.message?.content).text || '';
+    const owner=agenda.turns.sender(agentId,p);
+    const result=agenda.turns.finish(agentId,p,text);
+    if(/HUB_AGENDA:|\[HUB · Recordatorios /i.test(text)) {
+      // A shared chat stays shared. Only its sender gets their private agenda receipt.
+      const content=agenda.turns.receipt(agentId,p.sessionKey,text,null);
+      const emit=body=>publishChatEvent(agentId,{...p,message:{...p.message,content}},
+        (user,msg)=>user===owner ? {...msg,text:body} : msg);
+      void result.then(emit,()=>emit('No se pudo confirmar el cambio en Recordatorios.'));
       return;
     }
   }
   publishChatEvent(agentId, p);
 }
 
-function publishChatEvent(agentId, p) {
+function publishChatEvent(agentId, p, project) {
   if (!p || !p.sessionKey || p.isHeartbeat === true) return;
   const activity = observability.ingest(agentId, 'chat', p);
   if (activity.duplicate) return;
@@ -2087,7 +2219,7 @@ function publishChatEvent(agentId, p) {
     return;
   }
   if (p.state === 'delta') {
-    broadcast({ type: 'delta', agentId, sessionKey: p.sessionKey, runId: p.runId, deltaText: p.deltaText || '',
+    broadcast({ type: 'delta', agentId, sessionKey: p.sessionKey, runId: p.runId, deltaText: (agenda.turns?.delta(agentId,p) ?? p.deltaText) || '',
       ...(typeof p.replace === 'boolean' ? { replace: p.replace } : {}),
       ...(Number.isSafeInteger(p.seq) ? { seq: p.seq } : {}),
     });
@@ -2106,7 +2238,7 @@ function publishChatEvent(agentId, p) {
       ...(p.errorDetail ? { errorDetail: observability.redactor.safe(p.errorDetail) } : {}),
       ...(Number.isSafeInteger(p.seq) ? { seq: p.seq } : {}),
       ...(p.terminalVerified ? { terminalVerified: true } : {}),
-    });
+    },project);
     const l = getLink(agentId);
     if (l) {
       l.sessionsCache.at = 0;
@@ -2151,6 +2283,17 @@ function onAgentEvent(agentId, p) {
   if (activity.duplicate || p.isHeartbeat === true) return;
   const d = p.data || {};
   const base = { agentId, sessionKey: p.sessionKey, runId: p.runId };
+  if (p.stream === 'thinking') {
+    // Native reasoning text is private. Project only the estimated quantity
+    // of an incremental event for authorized watchers, never its contents.
+    const link = getLink(agentId);
+    if (!modelSpeed || !link?.authorizedMessageSubs.has(p.sessionKey) || managedSession(link, p.sessionKey)
+        || (p.agentId && p.agentId !== (link.cfg.gatewayAgentId || 'main'))) return;
+    if (typeof d.delta !== 'string' || !d.delta || !Number.isSafeInteger(p.seq) || typeof p.runId !== 'string') return;
+    const units = estimateTextUnits(d.delta.slice(0, 65536));
+    if (units > 0) broadcast({ ...base, type: 'model_speed_reasoning', units, seq: p.seq });
+    return;
+  }
   if (p.stream === 'tool') {
     // session.tool and agent/tool carry the same native shape. Projection was
     // already ingested above; emit the legacy tool frame without re-ingesting.
@@ -2371,7 +2514,10 @@ wss.on('connection', (ws, req) => {
         const idempotencyKey = access.namespaced(u, agentId, JSON.stringify([key, clientMessageId]), 'send');
         const voiceNote = await voice.prepareSend(u, l, key, m.voiceNoteId, idempotencyKey);
         const sender = access.user(u);
-        const message = hubIdentity.decorate(text, u, sender?.name || u);
+        const decorated = hubIdentity.decorate(text, u, sender?.name || u);
+        const agendaTurn = await agenda.turns?.prepare(u,agentId,key,decorated);
+        if(agendaTurn && (!access.user(u) || ws.authExpiresAt<Date.now() || !access.canKnown(u,l,key)))throw new Error('Acceso caducado');
+        const message = agendaTurn?.message ?? decorated;
         const r = await l.req('chat.send', {
           sessionKey: key, message,
           attachments: atts.length ? atts : undefined,
@@ -2382,6 +2528,7 @@ wss.on('connection', (ws, req) => {
           throw gatewayRpcError(r, 'fallo al enviar');
         }
         const runId = r.payload?.runId || null;
+        agendaTurn?.accepted(runId);
         voice.commitSend(voiceNote, runId);
         l.ensureSub(key);
         browserSend(ws, { type: 'send_accepted', ...response, runId }, true);
@@ -2390,7 +2537,10 @@ wss.on('connection', (ws, req) => {
       }
     } else if (m.type === 'watch') {
       // El navegador abre una sesión (o vuelve a ella): suscribir para ver herramientas.
+      const watch = { link: l, key, authorized: false };
+      if (!publicTenant) ws.openChatWatch = watch;
       if (l && await access.authorize(u, l, key)) {
+        watch.authorized = true; // An older async watch cannot replace the last requested one.
         (ws.watched ||= new Set()).add(key);
         while (ws.watched.size > 20) ws.watched.delete(ws.watched.values().next().value);
         const connection = l.ws;

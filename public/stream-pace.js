@@ -1,4 +1,4 @@
-/* Estimate only visible text. No gateway changes, token IDs, network calls or
+/* Estimate text growth, without disclosing its content. No gateway changes, token IDs, network calls or
  * retention of message content. Start at the first fragment; it is not timed. */
 (function (root) {
   'use strict';
@@ -29,14 +29,18 @@
       this.first = this.last = null; this.points = []; this.units = 0;
     }
     push(run, added, rewrite) {
+      const units = typeof added === 'string' && added.trim() ? estimate(added) : 0;
+      return this.pushUnits(run, units, rewrite);
+    }
+    pushUnits(run, units, rewrite = false) {
       if (!run) return false;
       if (run !== this.run) { this.clear(); this.run = run; }
       if (rewrite) { this.first = this.last = null; this.points = []; this.units = 0; }
-      if (typeof added !== 'string' || !added.trim() || rewrite) return false;
+      if (!Number.isFinite(units) || units <= 0 || units > 65536 || rewrite) return false;
       const at = this.clock();
       if (this.last !== null && at - this.last > STALL_MS) this.boundary(run);
       if (this.first === null) this.first = at;
-      else this.units += estimate(added);
+      else this.units += units;
       this.last = at;
       this.points.push({at, units:this.units});
       while (this.points.length > 1 && (this.points[1].at <= at - WINDOW_MS || this.points.length > 240)) this.points.shift();

@@ -2,12 +2,17 @@
 
 A sandboxed Electron client for an existing Hub server, with a persistent login,
 native uploads, download management, Linux notifications and microphone-only
-voice-note permission. The client does not start a Hub server, run models or bypass server permissions. Its version is
-independent of the server version. Windows/macOS builds are not included or tested.
+voice-note permission. The client does not start a Hub server, run models or
+bypass server permissions. Its version is independent of the server version.
+Windows/macOS builds are not included or tested.
+
+This source package carries desktop **1.1.1-community.1**. Its configuration,
+profile, launcher and application identifier are separate from an existing
+`hub-desktop` installation.
 
 ## Install
 
-Requirements: a Linux graphical session, Node.js22.12+ and npm, Internet access
+Requirements: a Linux graphical session, Node.js 22.12+ and npm, Internet access
 for the pinned Electron runtime, and standard Electron Linux system libraries.
 On Ubuntu/Debian these include GTK3, NSS, ALSA and X11 libraries. Use your system
 package manager if Electron reports a missing library.
@@ -28,7 +33,7 @@ The installer requires Chromium sandbox support. Where Linux restricts user
 namespaces it reuses an existing trusted, root-owned SUID Chrome/Chromium helper,
 if available. It does not run sudo or change AppArmor, kernel settings or sudoers.
 If no usable sandbox is available, resolve that with your system administrator;
-never use `--no-sandbox` or run the app as root. Releases/profiles are preserved.
+never use `--no-sandbox` or run the app as root. Releases and profiles are preserved.
 
 ## Choose your Hub server
 
@@ -53,34 +58,45 @@ HUB_URL=https://hub.example.com/ ~/.local/bin/openclaw-hub-desktop
 ```
 
 A saved config takes precedence over this temporary variable. An already-open
-single-instance client keeps its current server until closed/reopened.
+single-instance client keeps its current server until closed and reopened.
 
-## Files and notifications
+## Workspace and updates
 
+- **Focus mode** (Ctrl+Shift+B) hides the sidebar in a wide chat without leaving
+  the conversation or changing its draft. **Ctrl+K** opens Hub search, projects
+  and Work shortcuts from the same native menu.
+- The title bar shows the installed Linux version and the loaded web revision
+  separately. When `/api/branding` announces a newer interface, the menu offers a
+  **manual** update action; it never reloads automatically and refuses to reload
+  while a draft, recording, dialog, transfer or active turn is open.
+- Search and filter local download history without discarding it. Download rows
+  show file type, readable size, local start time and a keyboard-accessible
+  folder action.
+- Download progress supports pause/resume, cancellation and reveal-in-folder.
+  Choose a folder or enable a native save dialog from the menu. Filename
+  collisions do not overwrite existing files. Failed or expired file links
+  preserve the chat and draft.
+- Downloaded EXE/JSON files are never executed inside chat. The client does not
+  widen access to the gateway filesystem; prefer native deliverables for remote
+  agents.
+- The bell enables native pending-question and permission notifications while the
+  app is open, including minimized. Clicking opens the request, never answers or
+  grants permission. The menu offers a test notification. No delivery is
+  promised while the app is closed; browser/PWA Web Push is a separate alternative.
+- Ctrl+O attaches, Ctrl+J opens downloads, Ctrl+F finds, Ctrl+R reloads (with an
+  unsaved-draft confirmation), Ctrl+Q quits. Downloads go to the system
+  `Downloads/Hub` folder by default. Uninstalling does not remove downloaded files.
 - Attach using the file picker, drag-and-drop or Ctrl+V for screenshots. Attaching
   does not send automatically; review and press Send. Server limits still apply.
-- Downloads have progress, pause/resume, cancellation and reveal-in-folder. Choose
-  a folder or enable a native save dialog from the menu. Filename collisions do
-  not overwrite existing files. Failed/expired file links preserve chat and draft.
-- Downloaded EXE/JSON files are not executed inside chat. The client does not widen
-  access to the gateway filesystem; prefer native deliverables for remote agents.
-- The bell enables native pending-question/permission notifications while the app
-  is open, including minimized. Clicking opens the request, never answers or grants
-  permission. The menu offers a test notification. No delivery is promised while
-  the app is closed; browser/PWA Web Push is a separate alternative.
-- Ctrl+O attaches, Ctrl+J opens downloads, Ctrl+F finds, Ctrl+R reloads, Ctrl+Q quits.
-- Downloads go to the system Downloads/Hub folder by default. Uninstalling does
-  not remove downloaded files.
 
 ## Microphone and voice notes
 
 The Hub web interface records voice notes only after the desktop asks for native
-consent for that exact Hub origin. Consent covers **audio input only**:
-camera, screen capture and same-origin subframes remain denied. A microphone
-button in the toolbar shows the current state and revokes it; the menu exposes
-the same switch. Revoking stops an active recording and keeps its audio and text
-draft. The permission is remembered per origin and is not inherited by another
-server.
+consent for that exact Hub origin. Consent covers **audio input only**: camera,
+screen capture and same-origin subframes remain denied. A microphone button in
+the toolbar shows the current state and revokes it; the menu exposes the same
+switch. Revoking stops an active recording and keeps its audio and text draft.
+The permission is remembered per origin and is not inherited by another server.
 
 The desktop process only brokers the permission; recording, preview, playback,
 transcription and speech remain in the authenticated Hub page and the local voice
@@ -104,16 +120,17 @@ profile path. No Chrome/Chromium runtime is bundled in the source ZIP.
 - Native login/preferences: `~/.config/openclaw-hub-desktop/native/`.
 - Browser alternative: `~/.config/openclaw-hub-desktop/chrome/`.
 - Log: `~/.local/state/openclaw-hub-desktop/native.log` (keep private).
-- Launcher: `~/.local/bin/openclaw-hub-desktop`; `--version` prints the client version.
+- Launcher: `~/.local/bin/openclaw-hub-desktop`; `--version` prints the client
+  version. The application menu entry is `openclaw-hub.desktop`.
+- XDG_DATA_HOME, XDG_CONFIG_HOME and XDG_STATE_HOME are honored. `HUB_BIN_DIR`
+  overrides the launcher directory for managed or isolated installations.
+  `HUB_USER_DATA_DIR` isolates a native test profile. Profiles must not be
+  committed or shared in issues.
 
-The community client's paths are separate from an existing `hub-desktop` install.
-XDG_DATA_HOME/XDG_CONFIG_HOME/XDG_STATE_HOME are honored. `HUB_BIN_DIR` overrides
-the launcher directory for managed/isolated installations. `HUB_USER_DATA_DIR`
-isolates a native test profile. Profiles must not be committed or shared in issues.
-
-To update, close the client with no active transfers, install the reviewed new
-source, then reopen. Earlier releases remain for rollback; changing `current`
-does not replace a process that is already running.
+To upgrade the desktop package, close the client with no active transfers, install
+the reviewed new source, then reopen. Earlier releases remain for rollback; changing
+`current` does not replace a process that is already running. Interface updates
+loaded from the same Hub server use the explicit manual refresh described above.
 
 ```bash
 bash desktop/uninstall.sh
@@ -133,9 +150,11 @@ env -u WAYLAND_DISPLAY -u HUB_OZONE_PLATFORM xvfb-run -a -s '-screen 0 1440x1000
 env -u WAYLAND_DISPLAY -u HUB_OZONE_PLATFORM xvfb-run -a -s '-screen 0 1440x1000x24' node desktop/test/microphone-check.cjs
 ```
 
-The GUI suite additionally requires `python3-gi`, GTK3 and `python3-xlib`
-for a real URI-list drag source, and an isolated Xvfb display (not `:0` or `:1`).
-Never run its pointer automation on your interactive display.
+The unit suite covers shell protocol helpers, notification state, the guarded
+workspace update check and community release parsing. The GUI suite additionally
+requires `python3-gi`, GTK3 and `python3-xlib` for a real URI-list drag source, and
+an isolated Xvfb display (not `:0` or `:1`). Never run its pointer automation on
+your interactive display.
 
 The GUI suite uses the actual frontend against a local fixture, temporary profiles
 and inert downloads. It checks uploads, clipboard, downloads/hashes, errors without
@@ -154,12 +173,9 @@ env -u WAYLAND_DISPLAY -u HUB_OZONE_PLATFORM xvfb-run -a -s '-screen 0 1440x1000
 Tests isolate profiles and notifications from your desktop. Passing them does not
 certify every Linux distribution, compositor or notification service.
 
-Desktop 1.0.7-community.1 selects native Wayland when `WAYLAND_DISPLAY` is
-available, avoiding a GNOME/XWayland focus mismatch; X11 sessions still use X11.
-The window and its embedded web view are focused when opened or reactivated.
-This does not change the desktop session or disable sandboxing.
-
-Use `HUB_OZONE_PLATFORM=x11` or `--ozone-platform=x11` to retain the previously
+The launcher selects native Wayland when `WAYLAND_DISPLAY` is available, avoiding
+a GNOME/XWayland focus mismatch; X11 sessions still use X11. Use
+`HUB_OZONE_PLATFORM=x11` or `--ozone-platform=x11` to retain the previously
 validated X11/XWayland native-file-drop path. `HUB_OZONE_PLATFORM=wayland` and
 explicit `--ozone-platform` arguments are also supported. Native Wayland file
 drag-and-drop has not been certified; use the file picker if it does not work.

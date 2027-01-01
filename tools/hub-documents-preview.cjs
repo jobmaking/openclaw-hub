@@ -61,6 +61,16 @@ for(const {id,title,mimeType} of readerFixtures){
  files.set(id,{bytes,artifact:{id,type:'artifact',title,mimeType,sizeBytes:bytes.length,download:{mode:'bytes'}}});
 }
 const mediaFixture=process.env.HUB_FIXTURE_MEDIA==='1';
+const htmlFixture=process.env.HUB_FIXTURE_HTML==='1';
+const htmlFixtures=htmlFixture?[
+ {id:'fixture-html-main',title:'Informe HTML de ensayo.html',mimeType:'text/html; charset=utf-8',session:'main'},
+ {id:'fixture-html-work',title:'Informe HTML de otro agente.HTM',mimeType:'application/octet-stream',session:'work'},
+ {id:'fixture-html-empty',title:'Página sin texto.html',mimeType:'text/html',session:'main'},
+]:[];
+for(const {id,title,mimeType} of htmlFixtures){
+ const bytes=fs.readFileSync(path.join(viewerFixtures,title));
+ files.set(id,{bytes,artifact:{id,type:'artifact',title,mimeType,sizeBytes:bytes.length,download:{mode:'bytes'}}});
+}
 const zoomFixture=mediaFixture&&process.env.HUB_FIXTURE_IMAGE_ZOOM==='1';
 const mediaFixtures=mediaFixture?viewerManifest.media||[]:[];
 for(const {id,title,mimeType} of mediaFixtures){
@@ -83,10 +93,10 @@ function sampleEdit(phrase) {
 }
 const bridge = { id:agent, cfg:{url:'ws://127.0.0.1:1',gatewayAgentId:'main'}, connected:true, gatewayMethods:new Set(['tools.invoke']), async req(method,p) {
   if (method==='sessions.describe') return {ok:p.key===session.key,payload:{session:p.key===session.key?session:null}};
-  if (method==='artifacts.list') return {ok:true,payload:{artifacts:mediaFixture
-    ? mediaFixtures.filter(item=>item.session==='main').map(item=>files.get(item.id).artifact)
+  if (method==='artifacts.list') return {ok:true,payload:{artifacts:mediaFixture||htmlFixture
+    ? [...mediaFixtures,...htmlFixtures].filter(item=>item.session==='main').map(item=>files.get(item.id).artifact)
     : [...files.values()].filter(item=>!item.artifact.id.startsWith('fixture-reader-')).map(item=>item.artifact)}};
-  const downloadable=file=>mediaFixture?mediaFixtures.some(item=>item.session==='main'&&item.id===file.artifact.id):true;
+  const downloadable=file=>mediaFixture||htmlFixture?[...mediaFixtures,...htmlFixtures].some(item=>item.session==='main'&&item.id===file.artifact.id):true;
   if(method==='artifacts.download'&&files.has(p.artifactId)&&downloadable(files.get(p.artifactId))){
     const file=files.get(p.artifactId);
     return {ok:true,payload:{artifact:file.artifact,encoding:'base64',data:file.bytes.toString('base64')}};
@@ -109,17 +119,17 @@ const bridge = { id:agent, cfg:{url:'ws://127.0.0.1:1',gatewayAgentId:'main'}, c
   return {ok:true,payload:{runId:spec.idempotencyKey,result:{meta:{agentMeta:{provider:model.provider,model:model.id}},payloads:[{text:JSON.stringify(json)}]}}};
 } };
 bridge.gatewayMethods.add('agent');
-const workFixture=process.env.HUB_FIXTURE_WORK==='1'||mediaFixture;
+const workFixture=process.env.HUB_FIXTURE_WORK==='1'||mediaFixture||htmlFixture;
 const otherId='assistant-demo', runId='fixture-long-run';
 const other={...session,key:'agent:main:dashboard:word-source',sessionId:'fixture-source-v2',label:'Contrato de ensayo',hasActiveRun:true};
 let terminal=false,late=false;
 const otherLink={...bridge,id:otherId,sessions:async()=>[other], async req(method,p){
  if(method==='sessions.describe')return {ok:p.key===other.key,payload:{session:p.key===other.key?other:null}};
- if(method==='artifacts.list')return {ok:true,payload:{artifacts:mediaFixture
-   ? mediaFixtures.filter(item=>item.session==='work').map(item=>({...files.get(item.id).artifact,sessionKey:other.key,messageSeq:2}))
+ if(method==='artifacts.list')return {ok:true,payload:{artifacts:mediaFixture||htmlFixture
+   ? [...mediaFixtures,...htmlFixtures].filter(item=>item.session==='work').map(item=>({...files.get(item.id).artifact,sessionKey:other.key,messageSeq:2}))
    : [...files.values()].filter(x=>x.artifact.id.startsWith('fixture-word')||x.artifact.id.startsWith('fixture-reader-')).map(x=>({...x.artifact,runId:late&&x.artifact.id==='fixture-word-edit'?runId:'previous-version',sessionKey:other.key,messageSeq:2}))}};
  if(method==='artifacts.download'&&files.has(p.artifactId)){
-   const allowed=mediaFixture?mediaFixtures.some(item=>item.session==='work'&&item.id===p.artifactId):
+   const allowed=mediaFixture||htmlFixture?[...mediaFixtures,...htmlFixtures].some(item=>item.session==='work'&&item.id===p.artifactId):
      (p.artifactId.startsWith('fixture-word')||p.artifactId.startsWith('fixture-reader-'));
    if(!allowed)return {ok:false,payload:{error:'El archivo no pertenece a esta conversación'}};
    const file=files.get(p.artifactId);
@@ -154,7 +164,7 @@ app.get('/manifest.webmanifest',(req,res)=>res.type('application/manifest+json')
     {src:'/icons/hub-v2/icon-512.png',sizes:'512x512',type:'image/png',purpose:'any'}],
 }));
 app.get('/healthz',(req,res)=>res.json({preview:'hub-documents-local-v1',service:'HUB Documentos',status:'ready'}));
-app.get('/api/branding',(req,res)=>res.json({name:'HUB · Prueba',title:'HUB Documentos · Prueba local',emoji:'▤',version:version+' · DEMO',capabilities:{files:zoomFixture,modelSettings:false,push:false,voice:false,artifacts:true,artifactMedia:mediaFixture,...(workFixture?{workInbox:true}:{})}}));
+app.get('/api/branding',(req,res)=>res.json({name:'HUB · Prueba',title:'HUB Documentos · Prueba local',emoji:'▤',version:version+' · DEMO',capabilities:{files:zoomFixture,modelSettings:false,push:false,voice:false,artifacts:true,artifactMedia:mediaFixture,artifactHtml:htmlFixture,...(workFixture?{workInbox:true}:{})}}));
 app.get('/api/me',auth,(req,res)=>res.json({user,sessionScope:'own'}));
 app.get('/api/agents',auth,(req,res)=>res.json({agents:[{id:agent,name:'Primary · Simulación',emoji:'📄',connected:true,documentsEnabled:true,models:[model]},...(workFixture?[{id:otherId,name:'Assistant · Ensayo',emoji:'🧰',connected:true,documentsEnabled:true,models:[model]}]:[])]}));
 app.get('/api/sessions',auth,(req,res)=>res.json({sessions:[{...(workFixture&&req.query.agent===otherId?other:session),kind:'session'}],total:1}));
@@ -172,10 +182,10 @@ app.get('/api/session-settings',auth,(req,res)=>res.json({ok:true,settings:{key:
 app.post('/api/logout',auth,(req,res)=>{res.set('Set-Cookie','hubdocs_local=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');res.json({ok:true});});
 if(workFixture)fs.writeFileSync(policy,JSON.stringify({version:1,enabled:true,grants:{[user]:[agent,otherId]}}),{mode:0o600});
 const docs=createDocuments({dataDir:home,getLink,access,originAllowed,editor:documentEditor});
-docs.mount(app,auth);mountArtifactRoutes(app,{getLink,requireAuth:auth,authorizeSession:(req,l,k)=>access.authorize(req.user,l,k),documents:docs,mediaEnabled:mediaFixture});
+docs.mount(app,auth);mountArtifactRoutes(app,{getLink,requireAuth:auth,authorizeSession:(req,l,k)=>access.authorize(req.user,l,k),documents:docs,mediaEnabled:mediaFixture,htmlEnabled:htmlFixture});
 if(mediaFixture)app.all('/api/artifact-media',auth,(req,res)=>res.status(404).json({error:'La ruta multimedia del visor no está montada'}));
 if(workFixture){
- require('../lib/work-inbox').mountWorkInbox(app,{enabled:true,requireAuth:auth,getLinks:()=>mediaFixture?[otherLink]:[bridge,otherLink],access,documents:docs,
+ require('../lib/work-inbox').mountWorkInbox(app,{enabled:true,requireAuth:auth,getLinks:()=>mediaFixture||htmlFixture?[otherLink]:[bridge,otherLink],access,documents:docs,
   sessionKind:()=> 'session',activityAt:r=>r.updatedAt,dataDir:home,observe:id=>id===otherId?{connected:true,stale:false,activeRunId:terminal?null:runId,
   runs:[{runId,status:terminal?'completed':'running',endedAt:terminal?Date.now()-30000:null}]}:null});
  app.post('/api/fixture-work',auth,(req,res)=>{

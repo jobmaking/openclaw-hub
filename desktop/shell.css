@@ -118,3 +118,127 @@ kbd { font-family: inherit; font-size: 9px; border: 1px solid #ffffff12; backgro
 @media (max-width: 1120px) { .server { display: none; } }
 @media (max-width: 940px) { .app-tagline, .identity-divider { display: none; } }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: .001ms !important; transition: none !important; } }
+
+/* Native shell: keep a drag region even at the 860px minimum. */
+:root {--bg:#11161f;--surface:#171e29;--text:#e9f1fb;--border:#2a3545;--muted:#a9b5c8;--accent:#adcaff;--green:#76e3d3}
+.titlebar {background:#0d121b;border-color:#263346;padding-left:14px;gap:14px;white-space:nowrap;}
+.identity {flex:none;min-width:0;gap:8px;}
+.app-name {text-transform:uppercase;letter-spacing:1px;font-weight:720;}
+.app-tagline {color:#b4c5dc;font-size:12px;letter-spacing:.3px;}
+.app-mark {width:34px;height:34px;color:#67dfce;background:#152d34;border-color:#294c55;}
+.titlebar button,.statusbar button { -webkit-app-region:no-drag; }
+.drag-space {flex:1;min-width:38px;align-self:stretch;}
+.desk-tools {display:flex;align-items:center;gap:4px;-webkit-app-region:no-drag;}
+.tool-button,.titlebar .attach-button {display:inline-flex;align-items:center;justify-content:center;gap:8px;height:38px;min-width:38px;padding:0 10px;color:#c7d6e9;font-size:13px;font-weight:520;}
+.tool-button svg,.title-actions svg {width:18px;height:18px;}
+.tool-button kbd {font:500 11px system-ui;color:#b5c6e0;letter-spacing:.3px;padding:2px 6px;border:1px solid #3b495d;border-radius:4px;background:#1a2535;}
+.tool-button[aria-pressed=true],.download-toggle[aria-expanded=true] {background:#18373d;color:#81eddb;}
+.titlebar .attach-button {background:#1b2636;border-color:#32445b;}
+.titlebar .title-actions {padding:0;gap:3px;}
+.titlebar .icon-button {width:39px;height:39px;}
+.titlebar .server {font-size:11px;color:#acbdd2;max-width:210px;overflow:hidden;text-overflow:ellipsis;}
+#server-name {overflow:hidden;text-overflow:ellipsis;}
+.titlebar .server.insecure {color:#f5bf7d;}
+.titlebar button:hover:not(.window-close) {background:#223347;color:#f4f9ff;}
+body:not(.concentrate) .shortcut,.concentrate [data-command=find] kbd {display:none;}
+.concentrate .server {display:none;}
+.statusbar {font:500 11px system-ui;background:#0f151e;color:#b1bfd1;gap:12px;padding:0 13px;border-color:#283444;}
+.desktop-label,#app-version,.footer-controls #zoom-value,#ui-version {color:#bfd0e6;font-size:11px;}
+#app-version {border:0;margin:0;padding:0;font-variant-numeric:tabular-nums;}
+#ui-version {border-left:1px solid #354354;line-height:20px;padding:0 10px;border-radius:3px;}
+#update-interface {background:#78e1d3;color:#11292c;font-weight:670;padding:3px 11px;white-space:nowrap;border-radius:6px;}
+#update-interface:hover {background:#aff6ef;}
+#status-message {min-width:0;}
+#status-message.toast {color:#ffe0a2;}
+.footer-controls button {font-size:14px;color:#b3c2d6;}
+.downloads {background:#161f2b;border-color:#334055;}
+#history-search {background:#101721;border:1px solid #364862;color:#eef6ff;font:14px system-ui;padding:9px 12px;width:100%;border-radius:8px;user-select:text;}
+#history-search::placeholder {color:#9eafc7;}
+.history-tools {padding:0 18px 12px;}
+#history-filter {display:flex;gap:3px;align-items:center;margin-top:8px;}
+#history-filter button {height:33px;padding:0 9px;color:#c2cede;font-size:12px;flex:auto;}
+#history-filter [aria-pressed=true] {background:#2b3c53;color:#f1f7ff;}
+#no-matches {display:grid;justify-items:center;gap:12px;padding:25px 20px;font-size:13px;color:#c3d1e5;}
+#reset-history {color:#94e6dc;font-weight:600;min-height:32px;}
+#directory-path,.file-meta,.drawer-footer {font-size:11px;color:#abbdd3;}
+.drawer-footer button {font-size:11px;color:#c5d6ef;}
+.file-name {color:#e5efff;font-size:13px;}
+.file-actions button {color:#bfd5f4;min-height:30px;font-size:12px;}
+@media (max-width:1200px) { .titlebar .server {display:none;} .concentrate .attach-button span {display:none;} }
+@media (max-width:1090px) { .concentrate .tool-button:not(#focus-mode) span,.concentrate .app-tagline {display:none;} }
+@media (max-width:965px) { .titlebar {gap:9px;} .attach-button span,.tool-button kbd {display:none;} .title-actions .attach-button {width:38px;padding:0;} }
+@media (max-width:900px) { .titlebar .identity .app-name,.tool-button[data-command=find] span {display:none;} }
+
+/* 1.1.1: match the chat's surfaces and keep the full width for filenames. */
+.titlebar,.statusbar {background:#0d121b;border-color:#26303f}
+.titlebar {gap:16px;padding-left:17px}
+.identity .app-tagline {font-size:11px;color:#b6c4d6;background:#1b2635;border-radius:5px;padding:3px 6px}
+.titlebar .desk-tools {border-left:1px solid #293445;padding-left:9px;gap:6px}
+.titlebar button {border-radius:8px;box-shadow:none}
+.titlebar .window-controls button {border-radius:0}
+.titlebar .attach-button {background:transparent;border-color:transparent}
+.titlebar #download-toggle[aria-expanded=true] {background:#1b373d;color:#81e7d6;box-shadow:inset 0 0 0 1px #275053}
+.titlebar .desk-tools svg,.titlebar .attach-button svg {color:#b4c6df}
+.titlebar #focus-mode[aria-pressed=true] svg {color:inherit}
+.titlebar kbd {font-size:11px;font-weight:550;border-radius:5px;line-height:18px;padding:0 6px}
+.titlebar .server:not(.insecure) {color:#a7bacf}
+.titlebar .server:not(.insecure) svg {color:#8bcfc4}
+.titlebar .app-mark {background:#173436;color:#7fe6d4}
+#downloads {background:#141c28;border-color:#293444;--edge:18px;}
+.drawer-heading {padding:0 var(--edge);min-height:72px;gap:10px;flex-shrink:0;}
+.drawer-heading h2 {display:flex;align-items:center;margin:0;color:#f2f6fc;font-weight:650;font-size:19px;letter-spacing:-.4px;gap:10px}
+#drawer-count {font-size:12px;font-weight:600;line-height:21px;padding-inline:8px;border-radius:7px;letter-spacing:0;font-variant-numeric:tabular-nums;color:#c7d7ed;background:#253246;margin:0}
+#drawer-count:empty {display:none}
+.drawer-heading .icon-button {align-self:center;margin:0 -7px 0 0;width:36px;height:36px;color:#b3c2d7}
+#downloads .directory {display:flex;align-items:center;gap:10px;margin:0 var(--edge) 14px;padding:8px 10px;min-height:50px;background:#1c2736;border:1px solid #2a384a;border-radius:9px;}
+#downloads .directory:hover {background:#243345}
+#downloads .directory-icon {background:transparent;color:#9eb9e5;width:22px;height:24px}
+#downloads .directory-icon svg {width:20px;height:20px}
+#downloads .directory strong {font-weight:550;font-size:12px;color:#e4ecfc}
+#downloads .directory-arrow {color:#b9c9dd}
+#downloads .directory-arrow svg {width:17px;height:17px}
+#directory-path {margin-top:2px;color:#b4c4d9;font-size:11.5px}
+.history-tools {flex:none;padding:0 var(--edge);border-bottom:1px solid #2a3444;}
+.file-search {position:relative;display:flex;align-items:center;}
+.file-search>svg {position:absolute;inset-inline-start:11px;width:16px;height:16px;color:#a6bad1;pointer-events:none}
+#history-search {background:#0f151e;border-color:#334053;border-radius:9px;padding:0 9px 0 36px;height:39px;font-size:13px}
+#history-filter {display:flex;justify-content:space-between;margin-top:5px;gap:5px}
+#history-filter button {height:40px;padding:0 6px;border:0;border-bottom:2px solid transparent;border-radius:0;font-size:12px;font-weight:540;color:#adbed3;}
+#history-filter button:hover {color:#fff;background:#1c2633;}
+#history-filter [aria-pressed=true] {font-weight:650;color:#87e6d7;background:none;border-color:#6bdfcc;}
+#downloads :is(input,button):focus-visible {outline:2px solid #8cc9ff;outline-offset:-2px}
+.downloads-scroll {scrollbar-color:#374659 transparent;scroll-padding-block:6px}
+.download-list {padding:0 10px 12px;}
+.download-card {border:0;border-bottom:1px solid #263141;border-radius:0;padding:13px 8px;min-height:68px;display:grid;align-items:center;grid-template-columns:minmax(0,1fr) auto;column-gap:5px;margin:0;background:transparent;}
+.download-card:hover,.download-card:focus-within {background:#1f2c3c;border-radius:8px;}
+.file-heading {min-width:0;gap:10px;}
+.download-card .file-heading .file-icon {--file-tone:#aabed5;display:grid;place-items:center;position:relative;background:transparent;color:var(--file-tone);width:32px;height:38px;}
+.file-icon svg {width:32px;height:38px;stroke-width:1.55;}
+.download-card .file-heading .file-icon[data-kind=pdf] {--file-tone:#ffa19b}
+.download-card .file-heading .file-icon[data-kind=sheet] {--file-tone:#7addb1}
+.download-card .file-heading .file-icon[data-kind=text] {--file-tone:#93bcff}
+.download-card .file-heading .file-icon[data-kind=image] {--file-tone:#c5a5ff}
+.download-card .file-heading .file-icon[data-kind=archive] {--file-tone:#f2c679}
+.file-icon>span:not(:empty) {position:absolute;left:0;right:0;bottom:7px;border-radius:3px;color:#101823;background:var(--file-tone);text-align:center;font-size:10px;line-height:14px;font-weight:760;letter-spacing:.1px;}
+.file-name {color:#eef3fc;display:flex;font-size:13px;font-weight:570;line-height:1.5;unicode-bidi:isolate;}
+.file-name>span:first-child {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;}
+.file-name>span:last-child {flex:none;white-space:nowrap;}
+.file-info {display:flex;align-items:baseline;gap:6px 9px;flex-wrap:wrap;margin-top:4px;}
+.file-info time,.file-info .file-meta {font-size:11.5px;line-height:16px;font-variant-numeric:tabular-nums;}
+.file-info time {color:#aabbd1;}
+.file-info .file-meta {margin:0;}
+.download-card[data-state=completed] .file-meta {color:#aec1d6;}
+.download-card[data-state=completed] .file-meta::before {content:'';display:inline-block;width:5px;height:9px;border:solid #78dbb4;border-width:0 1.7px 1.7px 0;transform:rotate(45deg);margin:0 7px 1px 2px;}
+.download-card[data-state=cancelled]{opacity:1;}
+.file-progress {grid-column:1/-1;}
+.file-actions {margin:7px 0 0;grid-column:1/-1;}
+.file-actions:has([data-action=reveal]:not([hidden])) {grid-column:2;grid-row:1;margin:0;}
+.file-actions:not(:has(button:not([hidden]))) {display:none;}
+.file-actions [data-action=reveal] {width:34px;height:36px;color:#9fafc6;padding:0;display:grid;place-items:center;}
+.file-actions [data-action=reveal]:hover {background:#33465e;color:#eef6ff;}
+.file-actions svg {width:18px;height:18px;}
+.drawer-footer {padding:6px var(--edge);border-color:#2b3848;color:#adbed1;font-size:12px;}
+#clear-history {color:#c3d5eb;font-size:12px;min-height:32px;}
+#clear-history:hover {color:#ffb5af;}
+@media (max-width:980px) { .titlebar {gap:8px;padding-left:10px} .titlebar .desk-tools {gap:2px;padding-left:5px;} }
+@media (max-height:680px) { .drawer-heading {min-height:50px} #downloads .directory {margin-bottom:8px} }

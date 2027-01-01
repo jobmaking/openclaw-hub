@@ -132,6 +132,30 @@ gateway with isolated document model-run support; ordinary editing does not.
 Back up the complete private data directory, including the document SQLite store.
 To revoke reading as well as editing, remove the relevant grant.
 
+## Optional private reminders
+
+Reminders are off by default and the HUD shows no clock or record button without
+an operator policy. On a trusted installation, create private files under
+`data/` with mode `0600`: `hub-agenda.json` for explicit owner/agent bindings
+and digests, or `hub-agenda-chats.json` for explicit account/agent pairs. Never
+use wildcards or copy another installation's policy. Only the authenticated
+account named in the policy can list or change its records; shared conversations
+do not share receipts, preferences or prompt context. The optional native
+connector under `integrations/hub-agenda/` requires its own endpoint and
+per-agent secret file (0600) outside the workspace; it is not registered by the
+Hub automatically. No mailbox, push service or external channel is required and
+none is bundled. Keep the policy files and the resulting SQLite data private,
+and remove a binding to revoke access.
+
+## Projects, search and local data
+
+Projects are private per account in `data/hub-projects.json` (mode `0600`); they
+store references and notes, never copies of messages. Global search and title
+search query only conversations the current account can already access and keep
+using the gateway's native permissions. Work and file-following metadata stay
+under `data/work-inbox/`. The bundled search and Work features make no external
+network calls. Back up that state with the rest of `data/`; do not publish it.
+
 ## Optional skill review and usage
 
 Skill review is disabled unless the user record in private `data/users.json`
@@ -177,8 +201,9 @@ by the Hub. Model requests go through your own gateways.
 ## Persistent data and updates
 
 Back up **the complete `data/` directory privately**, including users, cookie
-secret, device identities, session owners, uploads and push credentials. It contains
-secrets and must not go into Git or issue attachments. For a simple coherent backup,
+secret, device identities, session owners, uploads, projects, reminder policies
+and stores, Work metadata and push credentials. It contains secrets and must not
+go into Git or issue attachments. For a simple coherent backup,
 stop the Hub, copy/encrypt data to protected storage, then start it again. Back up
 your OpenClaw gateway separately: Hub data is not a gateway conversation backup.
 

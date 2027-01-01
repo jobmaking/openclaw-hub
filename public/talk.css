@@ -1,0 +1,22 @@
+/* Botón y panel de conversación por voz en tiempo real. */
+#btn-talk { display: grid; place-items: center; flex: none; width: 44px; height: 44px; padding: 10px; border-radius: 12px; border-color: transparent; background: transparent; color: #bfcbea; }
+#btn-talk:hover { background: #30344b; }
+#btn-talk.active { color: #dfffe9; border-color: #4d9b70; background: #234a36; }
+#btn-talk .ui-icon { width: 22px; height: 22px; }
+.talk-panel { padding: 10px; margin: 2px 3px 8px; border: 1px solid #4e6760; border-radius: 12px; background: #16221f; }
+.talk-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.talk-title { color: #e2f5ea; font-size: 13px; font-weight: 600; }
+.talk-status { color: #b9d6c8; font-size: 12px; }
+.talk-dot { width: 8px; height: 8px; border-radius: 50%; background: #71d99c; box-shadow: 0 0 0 4px #71d99c20; animation: talk-pulse 1.4s ease-in-out infinite; }
+.talk-panel.connecting .talk-dot { background: #f3c56b; box-shadow: 0 0 0 4px #f3c56b20; }
+.talk-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.talk-actions button { min-height: 44px; min-width: 44px; padding: 8px 12px; font-size: 12px; }
+.talk-end { color: #ffe4e4; border-color: #a75d67; background: #6e3442; }
+.talk-panel #talk-audio { color: #e9f3ff; border-color: #5d748c; background: #334b62; }
+.talk-notice { margin-top: 6px; font-size: 12px; line-height: 1.5; color: #f3b3a6; overflow-wrap: anywhere; }
+.talk-notice:empty { display: none; }
+@keyframes talk-pulse { 50% { opacity: .45; } }
+@media (max-width: 820px) {
+  .talk-panel { padding: 8px; }
+}
+@media (prefers-reduced-motion: reduce) { .talk-dot { animation: none; } }

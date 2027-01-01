@@ -21,6 +21,12 @@
 @media(max-height:410px) and (orientation:landscape){.work-head{padding-block:4px}.work-tabs{margin-bottom:3px;padding-block:2px}.work-status{font-size:11px}.work-empty{padding-block:15px}}
 
 .work-inbox .work-tool[aria-disabled=true]{opacity:.52;cursor:default}
+.work-outside{display:flex;align-items:center;justify-content:space-between;gap:8px 10px;flex-wrap:wrap;margin:0 16px 7px;padding:8px 10px;border:1px solid #6d5b3c;border-radius:11px;background:#2c251b;color:#ffe0ae;font-size:12px;line-height:1.35;flex:none}
+.work-outside-text{min-width:0;flex:1 1 180px;overflow-wrap:anywhere}
+.work-outside .work-action{flex:none;min-height:44px;box-sizing:border-box;padding:0 10px;border-color:#8b734b;background:#42341f;color:#ffe4b8;white-space:normal}
+.work-outside[data-state=return]{border-color:#61568a;background:#29263d;color:#e4ddff}
+.work-outside[data-state=return] .work-action{border-color:#7566a6;background:#393453;color:#e9e2ff}
+.work-tab-outside{flex:none;padding:1px 4px;border-radius:6px;background:#ffcd9417;color:#ffcd94;font-size:10px;font-weight:700;line-height:1.2;white-space:nowrap}
 .work-inbox .work-back-chat{padding-inline:10px;font:inherit;font-size:13px;font-weight:650;white-space:nowrap}
 .work-inbox .work-back-chat:hover{border-color:#8b7db8}
 .work-head .work-head-copy{min-width:0}
@@ -51,10 +57,16 @@
 .work-guide{margin:0;padding:2px 18px;color:#d3daee;font-size:13px;line-height:1.35;flex:none}
 .work-inbox .work-file .work-card-main{grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:10px 11px;min-height:68px}
 .work-file .work-description{gap:5px}
-.work-file .work-meta{display:flex;align-items:center;gap:7px;width:100%;min-width:0}
+.work-file .work-meta{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:3px 7px;width:100%;min-width:0}
+.work-file-badges{display:flex;align-items:center;flex-wrap:wrap;gap:3px 6px;min-width:0}
+.work-file-name{display:flex;max-width:100%;min-width:0;white-space:nowrap;overflow-wrap:normal}
+.work-file-name-head{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.work-file-name-tail{flex:none;white-space:nowrap}
+.work-file-version{flex:none;padding:1px 5px;border-radius:5px;color:#dcd1ff;background:#bdbbff14;font-size:11px;font-weight:650;white-space:nowrap}
+.work-file-date{flex:none;color:#aab2c7;font-size:12px;line-height:1.35;white-space:nowrap;font-variant-numeric:tabular-nums}
 .work-file-owner{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#e6dfff;font-size:12px;font-weight:690}
 .work-file-format{flex:none;padding:1px 5px;border-radius:5px;color:#9de8dc;background:#65cebc17;font-size:11px;font-weight:650}
-.work-file-source{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#adb6cc;font-size:12px}
+.work-file-source{display:block;width:100%;max-width:100%;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#adb6cc;font-size:12px}
 .work-file-action{box-sizing:border-box;display:grid;place-items:center;min-height:44px;min-width:56px;padding:0 8px;color:#ddd6ff;background:#2e2b42;border:1px solid #625b86;border-radius:8px;font-size:13px;font-weight:690;white-space:nowrap}
 .work-file-read,.work-reader .work-reader-nav .work-reader-primary{color:#211a38;background:#c7baff;border-color:#c7baff}
 .work-file .work-card-main:hover .work-file-read,.work-reader .work-reader-nav .work-reader-primary:not([aria-disabled=true]):hover{background:#e0d7ff}
@@ -81,6 +93,7 @@
   .work-head{padding-inline:22px}.work-head h2{font-size:24px}
   .work-scope,.work-filter,.work-panel{padding-inline:22px}.work-tabs{margin-inline:22px}
   .work-guide,.work-status{padding-inline:24px}
+  .work-outside{margin-inline:22px;padding:8px 14px}
   .work-panel{scrollbar-gutter:stable}
   .work-reader-bar,.work-reader-nav,.work-reader-identity,.work-reader-options{padding-inline:20px}
   .work-reader-identity h2{font-size:18px}
@@ -106,6 +119,7 @@
 @media(max-width:620px),(pointer:coarse) and (max-width:920px){
   .work-scope{padding-inline:12px}
   .work-guide{padding-inline:13px}
+  .work-outside{margin-inline:12px;padding:8px 10px}
   .work-reader-bar{padding-top:max(7px,env(safe-area-inset-top))}
   .work-reader-bar,.work-reader-nav{padding-left:max(11px,env(safe-area-inset-left));padding-right:max(11px,env(safe-area-inset-right))}
   .work-reader-identity h2{-webkit-line-clamp:3}

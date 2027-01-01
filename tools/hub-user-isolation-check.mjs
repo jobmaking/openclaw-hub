@@ -159,6 +159,30 @@ try {
     const alice = await (await api(cookieAlice, '/api/sessions', { agent: 'assistant', fresh: '1' })).json();
     assert.ok(alice.sessions.some(s => s.key === old)); assert.ok(!alice.sessions.some(s => s.key === own));
   });
+  await check('Title search only sees permitted chats and returns no snippets', async () => {
+    const query = {agent:'assistant', titleQuery:'private-alice'};
+    const visible = await (await api(cookieAlice,'/api/sessions',query)).json();
+    const denied = await (await api(cookieBob,'/api/sessions',query)).json();
+    assert.deepEqual(visible.sessions.map(r=>r.key),[old]);
+    assert.ok(!('snippet' in visible.sessions[0]));
+    assert.deepEqual(denied.sessions,[]);
+  });
+  await check('Projects enforce the authenticated owner and exact chat; stale account tabs cannot create',async()=>{
+    const send=(path,body,user='bob')=>fetch(base+'/api/projects'+path,{method:'POST',headers:{Cookie:cookieBob,
+      'Content-Type':'application/json','X-Hub-Projects':'1','X-Hub-Account':user},body:JSON.stringify(body)});
+    assert.equal((await send('',{name:'Rejected'},'alice')).status,409);
+    const result=await send('',{name:'A local project'});
+    assert.ok(result.ok);const {project}=await result.json();assert.ok(project.id);
+    const path='/'+project.id;
+    assert.equal((await api(cookieAlice,'/api/projects'+path)).status,404);
+    assert.equal((await send(path+'/chats',{agent:'assistant',key:old,sessionId:'sid-'+old,rev:1})).status,403);
+    const linked=await send(path+'/chats',{agent:'assistant',key:own,sessionId:'sid-'+own,rev:1});
+    assert.equal(linked.status,200);
+    const detail=await (await api(cookieBob,'/api/projects'+path)).json();
+    assert.equal(detail.project.chats[0].key,own);
+    assert.ok((await send(path+'/delete',{rev:2,confirm:true})).ok);
+    assert.equal((await api(cookieBob,'/api/projects'+path)).status,404);
+  });
   await check('Community edition keeps every authorized conversation in the general view', async () => {
     const general = await (await api(cookieAlice, '/api/sessions', { agent: 'assistant', all: '1', fresh: '1' })).json();
     assert.ok(general.sessions.some(s => s.key === central && s.key !== centralChild));

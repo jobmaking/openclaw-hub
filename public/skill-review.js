@@ -1,4 +1,4 @@
-/* Skill Workshop review. All proposal text is inert; only an explicit reviewed revision may be decided. */
+/* Skill Workshop review. Proposal text is inert; manual decisions bind the reviewed revision. */
 (() => {
   'use strict';
   if (window.HubSkillReview) return;
@@ -62,7 +62,10 @@
       dispose();
       owner = { ...next, generation: ++sequence, controllers: new Set(), proposals: null,
         listError: '', listRead: null, listVersion: 0, inspection: null, inspectVersion: 0,
-        selection: null, action: null, notice: '', view: 'list' };
+        selection: null, action: null, notice: '', view: 'list',
+        auto: { state: 'idle', available: false, enabled: false, cas: null, last: null,
+          hasData: false, error: '', message: '', messageError: false, messageSuccess: false,
+          unsupported: false, read: null, action: null, readSeq: 0, actionSeq: 0 } };
     } else { owner.name = next.name; owner.catalog = next.catalog; }
     ensureTrigger();
     if (ui) ui.agent.textContent = 'Workshop compartido · ' + owner.name;
@@ -103,7 +106,7 @@
     if(!header)return;
     const slot=header.closest('[data-work-header]')&&document.getElementById('hub-chat-skill-slot');
     const labelNode=trigger.querySelector('.hub-sr-trigger-label');
-    const name=slot?'Skill':'Skills';
+    const name=slot?'Revisar habilidades':'Skills';
     if(labelNode.textContent!==name)labelNode.textContent=name;
     trigger.querySelector('.hub-sr-trigger-icon').toggleAttribute('hidden',!slot);
     if(slot){if(trigger.parentNode!==slot)slot.append(trigger);}
@@ -154,6 +157,24 @@
     return params.toString();
   };
   function failure(error) { return literal(error?.message || 'No se pudo contactar con el Workshop.') + (error?.code ? ' [' + literal(error.code) + ']' : ''); }
+  function parseAuto(scope, data) {
+    const value = data?.autoApproval;
+    const last = value?.last;
+    const validLast = last === null || !!last && typeof last === 'object' && !Array.isArray(last)
+      && ['applied', 'unconfirmed'].includes(last.status) && typeof last.name === 'string' && !!last.name.trim()
+      && Number.isFinite(last.at);
+    if (!data || data.agent !== scope.agent || !value || typeof value !== 'object'
+      || typeof value.enabled !== 'boolean' || typeof value.available !== 'boolean'
+      || value.version !== null && typeof value.version !== 'string' || !validLast) {
+      throw new Error('La respuesta de aprobación automática no corresponde a este bot o está incompleta.');
+    }
+    return { enabled: value.enabled, available: value.available, version: value.version,
+      last: last ? { status: last.status, name: last.name, at: last.at } : null };
+  }
+  function autoTime(at) {
+    try { return new Date(at).toLocaleString('es-ES', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }); }
+    catch { return ''; }
+  }
   function validProposal(data, scope, id) {
     if (data.agent !== scope.agent || !data.proposal || data.proposal.id !== id || typeof data.proposal.revisionHash !== 'string' || !data.proposal.revisionHash) {
       throw new Error('La respuesta no corresponde al borrador y la revisión solicitados.');
@@ -208,6 +229,7 @@
     const scope = syncScope();
     if (!scope) return Promise.resolve();
     schedule();
+    if (ui?.dialog.open) void readAuto(scope);
     return readList(scope);
   }
 
@@ -216,14 +238,16 @@
     const dialog = element('dialog', 'hub-sr-dialog'); dialog.id = 'skill-review-dialog';
     dialog.setAttribute('aria-labelledby', 'skill-review-title');
     // Static shell only. Every server-controlled value below is assigned with textContent.
-    dialog.innerHTML = '<header class="hub-sr-heading"><div><p class="hub-sr-eyebrow" id="skill-review-agent"></p><h2 id="skill-review-title">Skills en revisión</h2><p class="hub-sr-intro">Ningún cambio se aplica sin tu decisión.</p></div><button type="button" class="hub-sr-close" aria-label="Cerrar revisión de skills" title="Cerrar"><span aria-hidden="true">×</span></button></header>' +
-      '<div class="hub-sr-body"><aside class="hub-sr-sidebar" aria-label="Propuestas de skills"><div class="hub-sr-list-heading"><h3>Pendientes <span id="skill-review-count"></span></h3><button type="button" class="hub-sr-refresh">Actualizar</button></div><p id="skill-review-list-status" class="hub-sr-list-status" role="status" aria-live="polite"></p><div id="skill-review-list" class="hub-sr-list" role="list"></div></aside><section id="skill-review-detail" class="hub-sr-detail" aria-label="Detalle de la propuesta"></section></div>' +
+    dialog.innerHTML = '<header class="hub-sr-heading"><div><p class="hub-sr-eyebrow" id="skill-review-agent"></p><h2 id="skill-review-title">Skills en revisión</h2><p class="hub-sr-intro">Revisa las propuestas pendientes de este bot.</p></div><button type="button" class="hub-sr-close" aria-label="Cerrar revisión de skills" title="Cerrar"><span aria-hidden="true">×</span></button></header>' +
+      '<div class="hub-sr-body"><aside class="hub-sr-sidebar" aria-label="Propuestas de skills"><section class="hub-sr-auto" id="skill-auto-approval" aria-labelledby="skill-auto-title" hidden><div class="hub-sr-auto-head"><div class="hub-sr-auto-copy"><h3 id="skill-auto-title">Aprobación automática</h3><p class="hub-sr-auto-scope">Ajuste compartido de este bot</p></div><button type="button" class="hub-sr-auto-toggle" id="skill-auto-toggle" role="switch" aria-checked="false" aria-labelledby="skill-auto-title" aria-describedby="skill-auto-help"><span class="hub-sr-auto-track" aria-hidden="true"><span class="hub-sr-auto-knob"></span></span><span id="skill-auto-state">Desactivada</span></button></div><p id="skill-auto-help" class="hub-sr-auto-help">Incluye las pendientes: con escaneo limpio y sin ningún hallazgo, se aplican solas las correcciones y las skills nuevas sin archivos de apoyo. Cualquier aviso las deja para revisión manual. No revisa el significado; actívalo solo en bots de confianza. No cambia permisos.</p><p id="skill-auto-status" class="hub-sr-auto-status" role="status" aria-live="polite"></p><p id="skill-auto-last" class="hub-sr-auto-last"></p><button type="button" id="skill-auto-retry" class="hub-sr-auto-retry" hidden>Reintentar consulta</button></section><div class="hub-sr-list-heading"><h3>Pendientes <span id="skill-review-count"></span></h3><button type="button" class="hub-sr-refresh">Actualizar</button></div><p id="skill-review-list-status" class="hub-sr-list-status" role="status" aria-live="polite"></p><div id="skill-review-list" class="hub-sr-list" role="list"></div></aside><section id="skill-review-detail" class="hub-sr-detail" aria-label="Detalle de la propuesta"></section></div>' +
       '<footer class="hub-sr-footer"><p id="skill-review-action-message" class="hub-sr-action-message" role="status" aria-live="polite"></p><label class="hub-sr-confirm"><input id="skill-review-confirm" type="checkbox" aria-describedby="skill-review-revision"><span>He revisado este borrador y sus avisos.</span></label><div class="hub-sr-actions"><button type="button" id="skill-review-reject" class="hub-sr-reject">Rechazar</button><button type="button" id="skill-review-apply" class="hub-sr-apply">Aceptar skill</button></div></footer>';
     const find = selector => dialog.querySelector(selector);
     ui = { dialog, agent: find('#skill-review-agent'), body: find('.hub-sr-body'), list: find('#skill-review-list'),
       count: find('#skill-review-count'), listStatus: find('#skill-review-list-status'), detail: find('#skill-review-detail'),
       refresh: find('.hub-sr-refresh'), close: find('.hub-sr-close'), confirm: find('#skill-review-confirm'),
       apply: find('#skill-review-apply'), reject: find('#skill-review-reject'), actionMessage: find('#skill-review-action-message'),
+      autoPanel: find('#skill-auto-approval'), autoToggle: find('#skill-auto-toggle'), autoState: find('#skill-auto-state'),
+      autoStatus: find('#skill-auto-status'), autoLast: find('#skill-auto-last'), autoRetry: find('#skill-auto-retry'),
       rows: new Map(), previousFocus: null };
     ui.agent.textContent = 'Workshop compartido · ' + owner.name;
     ui.close.addEventListener('click', () => closeReview(true));
@@ -236,6 +260,8 @@
     });
     ui.apply.addEventListener('click', () => { void decide('apply'); });
     ui.reject.addEventListener('click', () => { void decide('reject'); });
+    ui.autoToggle.addEventListener('click', () => { void toggleAuto(); });
+    ui.autoRetry.addEventListener('click', () => { void readAuto(syncScope(), { force: true }); });
     dialog.addEventListener('cancel', event => { event.preventDefault(); closeReview(true); });
     dialog.addEventListener('keydown', event => { if (event.key === 'Escape') event.stopPropagation(); });
     // Native dialog gestures must not reach the chat's global swipe-navigation handlers.
@@ -246,7 +272,7 @@
       if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) closeReview(true);
     });
     document.body.append(dialog);
-    renderDetail(); renderList(); renderFooter();
+    renderDetail(); renderList(); renderFooter(); renderAuto();
   }
   function fitDialog() {
     if (!ui?.dialog.open) return;
@@ -266,10 +292,12 @@
     if (!ui.dialog.open) {
       if(trigger?.closest('#hub-chat-skill-slot'))document.dispatchEvent(new Event('hub-skill-action-open'));
       ui.previousFocus = document.activeElement;
-      renderDetail(); renderList(); renderFooter();
+      renderDetail(); renderList(); renderFooter(); renderAuto();
       ui.dialog.showModal(); fitDialog(); ui.close.focus({ preventScroll: true });
     }
-    renderTrigger(); await readList(scope);
+    renderTrigger();
+    void readAuto(scope);
+    await readList(scope);
   }
   function closeReview(restoreFocus = true) {
     if (!ui) return;
@@ -278,6 +306,7 @@
     if (owner) {
       owner.inspection?.controller.abort(); owner.inspection = null; ++owner.inspectVersion;
       owner.selection?.artifactController?.abort(); owner.selection = null; owner.view = 'list';
+      owner.auto.read?.controller.abort(); owner.auto.read = null; ++owner.auto.readSeq;
     }
     ui.detail.replaceChildren(); ui.rows.clear(); ui.list.replaceChildren();
     ui.confirm.checked = false; ui.previousFocus = null;
@@ -340,6 +369,115 @@
       if (ui.list.children[index] !== row) ui.list.insertBefore(row, ui.list.children[index] || null);
     });
     for (const [id, row] of ui.rows) if (!retained.has(id)) { row.remove(); ui.rows.delete(id); }
+  }
+
+  function renderAuto() {
+    if (!ui || !owner) return;
+    const auto = owner.auto;
+    const visible = !!auto && auto.state !== 'unsupported';
+    ui.autoPanel.hidden = !visible;
+    if (!visible) return;
+    const ready = auto.hasData && auto.available && (auto.state === 'ready' || auto.state === 'loading');
+    const saving = !!auto.action, busy = saving || !!auto.read;
+    ui.autoToggle.hidden = !ready;
+    ui.autoToggle.dataset.busy = String(saving);
+    ui.autoToggle.setAttribute('aria-disabled', String(busy));
+    ui.autoToggle.setAttribute('aria-checked', String(auto.enabled === true));
+    ui.autoToggle.classList.toggle('hub-sr-auto-on', auto.enabled === true);
+    ui.autoState.textContent = saving ? 'Guardando…' : auto.enabled ? 'Activada' : 'Desactivada';
+    const lines = [];
+    if (!auto.hasData && (auto.state === 'loading' || auto.read)) lines.push('Consultando la aprobación automática…');
+    if (auto.message) lines.push(auto.message);
+    if (auto.error) lines.push(auto.error);
+    if (auto.state === 'ready' && !auto.available) lines.push('No disponible para este bot. El flujo manual no cambia.');
+    ui.autoStatus.textContent = lines.join('\n');
+    ui.autoStatus.classList.toggle('hub-sr-error', !!auto.error || !!auto.messageError);
+    ui.autoStatus.classList.toggle('hub-sr-success', !auto.error && !auto.messageError && !!auto.messageSuccess);
+    if (auto.state === 'ready' && auto.last) {
+      const when = autoTime(auto.last.at);
+      ui.autoLast.textContent = auto.last.status === 'applied'
+        ? 'Última aplicación confirmada: ' + auto.last.name + (when ? ' · ' + when : '') + '.'
+        : 'Última aplicación sin confirmar: ' + auto.last.name + (when ? ' · ' + when : '') + '. Revisa la lista; no se asume aplicada.';
+      ui.autoLast.dataset.status = auto.last.status;
+    } else if (auto.state === 'ready' && auto.available) {
+      ui.autoLast.textContent = 'Sin aplicaciones automáticas registradas.';
+      delete ui.autoLast.dataset.status;
+    } else {
+      ui.autoLast.textContent = '';
+      delete ui.autoLast.dataset.status;
+    }
+    ui.autoRetry.hidden = auto.state !== 'error';
+    ui.autoRetry.disabled = !!auto.read || busy;
+  }
+
+  function readAuto(scope, options = {}) {
+    if (!scope || scope !== owner || !ui?.dialog.open || !current(scope)) return Promise.resolve();
+    const auto = scope.auto;
+    if (auto.action) return Promise.resolve();
+    if (auto.unsupported && !options.force) { renderAuto(); return Promise.resolve(); }
+    if (auto.read) return auto.read.promise;
+    const job = { token: ++auto.readSeq, controller: new AbortController() };
+    auto.read = job; auto.state = 'loading'; renderAuto();
+    job.promise = (async () => {
+      try {
+        const params = new URLSearchParams({ agent: scope.agent });
+        const data = await request(scope, '/api/skill-auto-approval?' + params.toString(), { controller: job.controller });
+        if (!current(scope) || !ui?.dialog.open || auto.read !== job) return;
+        const next = parseAuto(scope, data);
+        auto.available = next.available; auto.enabled = next.enabled; auto.cas = next.version;
+        auto.last = next.last; auto.hasData = true; auto.error = ''; auto.state = 'ready';
+      } catch (error) {
+        if (!current(scope) || !ui?.dialog.open || auto.read !== job || error.name === 'AbortError') return;
+        if ([401, 403, 404].includes(error.status)) {
+          auto.unsupported = true; auto.state = 'unsupported'; auto.error = '';
+        } else {
+          auto.state = 'error'; auto.error = 'No se pudo consultar la aprobación automática. El flujo manual sigue disponible. ' + failure(error);
+        }
+      } finally {
+        if (current(scope) && auto.read === job) {
+          auto.read = null; renderAuto();
+        }
+      }
+    })();
+    return job.promise;
+  }
+
+  async function toggleAuto() {
+    const scope = syncScope();
+    if (!scope || scope !== owner || !ui?.dialog.open) return;
+    const auto = scope.auto;
+    if (!auto || auto.state !== 'ready' || !auto.available || auto.action || auto.read) return;
+    const enabled = !auto.enabled, version = auto.cas;
+    const job = { token: ++auto.actionSeq, controller: new AbortController(), enabled, version };
+    auto.action = job; auto.error = ''; auto.message = '';
+    auto.messageError = false; auto.messageSuccess = false;
+    renderAuto();
+    try {
+      const data = await request(scope, '/api/skill-auto-approval', {
+        controller: job.controller, body: { agent: scope.agent, enabled, version } });
+      if (!current(scope) || auto.action !== job) return;
+      const next = parseAuto(scope, data);
+      auto.available = next.available; auto.enabled = next.enabled; auto.cas = next.version;
+      auto.last = next.last; auto.hasData = true; auto.state = 'ready';
+      auto.message = next.enabled ? 'Aprobación automática activada.' : 'Aprobación automática desactivada.';
+      auto.messageSuccess = true;
+    } catch (error) {
+      if (!current(scope) || auto.action !== job || error.name === 'AbortError') return;
+      if ([401, 403, 404].includes(error.status)) {
+        auto.unsupported = true; auto.state = 'unsupported'; auto.error = '';
+      } else {
+        auto.messageError = true;
+        auto.message = error.status === 409
+          ? 'La configuración cambió en otra sesión. No se ha reintentado; se consulta el estado actual.'
+          : 'No se confirmó el cambio y no se ha reintentado. ' + failure(error);
+      }
+    } finally {
+      if (current(scope)) {
+        if (auto.action === job) auto.action = null;
+        renderAuto();
+        if (!auto.unsupported && !auto.messageSuccess) void readAuto(scope, { force: true });
+      }
+    }
   }
 
   function textSection(title, text, id) {

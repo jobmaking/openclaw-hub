@@ -8,6 +8,7 @@ const { randomUUID } = require('node:crypto');
 const { hubUrl, externalUrl, sameOrigin, hubDocument, microphonePermission, downloadLink, nextDownloadPath, readJson, writeJson, restoreDownloads, windowBounds, focusLiveView } = require('./core.cjs');
 const { snapshotScript, openScript, pendingItems, HubNotifications } = require('./notifications.cjs');
 const version = require('./package.json').version;
+const desk = require('./workspace.cjs');
 
 app.setName('Hub');
 app.setDesktopName('openclaw-hub.desktop');
@@ -26,6 +27,8 @@ else {
   let shellReady = false, quitting = false, downloadsOpen = process.argv.includes('--downloads');
   let loading = true, loadError = '', findOpen = false, findResult = null, toast = '';
   let loadToken = 0, reloadPending = false;
+  let uiVersion = '', available = '', checkedAt = 0, checkTimer, focusKey = '', focusChanging = false;
+  let versionJob = null, updateBusy = false;
   let flushTimer, toastTimer, windowTimer, progressTimer;
   let notifier, notificationTimer, notificationRead = false, notificationEpoch = 0;
   let microphonePrompt = null, microphoneEpoch = 0;
@@ -53,6 +56,7 @@ else {
   function publicState() {
     return {
       version, host: target.host, secure: target.protocol === 'https:', loading, loadError,
+      uiVersion, available, focusMode: Boolean(focusKey), updateBusy,
       maximized: Boolean(win?.isMaximized()), downloadsOpen, findOpen, findResult, toast,
       minimized: Boolean(win?.isMinimized()), focused: Boolean(win?.isFocused()),
       notifications: Boolean(settings?.notifications), notificationsSupported: Notification.isSupported(),
@@ -60,8 +64,8 @@ else {
       microphone: settings?.microphone === true,
       zoom: Math.round((settings?.zoom || 1) * 100), askSave: Boolean(settings?.askSave),
       directory: settings?.directory || '',
-      downloads: (records || []).slice(0, 100).map(({ id, name, state, received, total, paused, resumable, speed }) =>
-        ({ id, name, state, received, total, paused, resumable, speed })),
+      downloads: (records || []).slice(0, 100).map(({ id, name, state, received, total, paused, resumable, speed, startedAt }) =>
+        ({ id, name, state, received, total, paused, resumable, speed, startedAt })),
     };
   }
 
@@ -89,7 +93,10 @@ else {
     view.setBounds({ x: 0, y: top, width: Math.max(0, width - (downloadsOpen ? 360 : 0)), height: Math.max(0, height - top - 28) });
   }
 
-  function showDownloads(value = true) { downloadsOpen = value; layout(); publish(); }
+  function showDownloads(value = true) {
+    downloadsOpen = value; layout(); publish();
+    if (!value && !findOpen) focusLiveView(view, quitting);
+  }
 
   function focusHub() {
     if (quitting || !win || win.isDestroyed()) return;
@@ -221,6 +228,86 @@ else {
     view.webContents.focus();
   }
 
+  function loadedView() {
+    const wc = view?.webContents;
+    return !quitting && !loading && !loadError && wc && !wc.isDestroyed() && hubDocument(wc.getURL(), target) ? wc : null;
+  }
+
+  async function openWorkspace(name) {
+    const wc = loadedView();
+    if (!wc || !Object.hasOwn(desk.scripts, name)) return;
+    if (findOpen) setFind(false);
+    wc.focus();
+    const result = await wc.executeJavaScript(desk.scripts[name], true).catch(() => 'unavailable');
+    if (wc !== loadedView() || result === 'ok') return;
+    if (result === 'login') tell('Inicia sesión para acceder a tu espacio.');
+    else if (result === 'modal') tell('Cierra primero el panel abierto.');
+    else tell('Esta opción no está disponible en esta vista.');
+  }
+
+  async function toggleFocusMode() {
+    const wc = loadedView(), token = loadToken;
+    if (!wc || focusChanging) return;
+    focusChanging = true;
+    try {
+      if (focusKey) {
+        await wc.removeInsertedCSS(focusKey);
+        if (token === loadToken) focusKey = '';
+      } else {
+        const wide = await wc.executeJavaScript("innerWidth > 820 && !!document.querySelector('#app:not(.hidden) #composer:not(.hidden) #input:not([disabled])') && !document.querySelector('dialog[open]')");
+        if (token !== loadToken || wc !== loadedView()) return;
+        if (!wide) return tell('Abre un chat en una ventana amplia para usar el modo concentración.');
+        const key = await wc.insertCSS(desk.focusCSS);
+        if (token !== loadToken || wc !== loadedView()) { await wc.removeInsertedCSS(key).catch(() => {}); return; }
+        focusKey = key;
+      }
+      if (!findOpen) focusLiveView(view, quitting);
+    } catch { if (!quitting) tell('No se pudo cambiar la vista.'); }
+    finally { focusChanging = false; publish(); }
+  }
+
+  // Compare the loaded HTML revision, not the sidebar label (which may already
+  // reflect a newer server). A version check cannot trigger navigation.
+  async function checkInterface(force = false) {
+    const wc = loadedView(), token = loadToken;
+    if (!wc || versionJob || (!force && Date.now() - checkedAt < 60000)) return;
+    const job = versionJob = new AbortController(); checkedAt = Date.now();
+    const timeout = setTimeout(() => job.abort(), 6500);
+    const valid = () => versionJob === job && wc === loadedView() && token === loadToken;
+    try {
+      const current = desk.release(await wc.executeJavaScript(desk.versionScript));
+      if (!valid()) return;
+      uiVersion = current; publish();
+      if (!current) return;
+      const response = await hubSession.fetch(new URL('/api/branding', target).href, {
+        method:'GET', cache:'no-store', credentials:'omit', redirect:'error', signal:job.signal,
+      });
+      if (!response.ok) throw Error('Unavailable');
+      const candidate = desk.release((await response.json()).version);
+      if (!valid()) return;
+      available = desk.isNewer(candidate, uiVersion) ? candidate : '';
+      publish();
+      if (force && !available && candidate) tell('Interfaz cargada: ' + uiVersion + ' · Servidor: ' + candidate);
+    } catch {
+      if (valid()) { available = ''; publish(); if (force) tell('No se pudo comprobar la versión del servidor.'); }
+    } finally { clearTimeout(timeout); if (versionJob === job) versionJob = null; }
+  }
+
+  async function applyInterface() {
+    const wc = loadedView(), token = loadToken, offered = available;
+    if (!wc || !offered || updateBusy) return;
+    updateBusy = true; publish();
+    try {
+      const idle = await wc.executeJavaScript(desk.idleScript).catch(() => false);
+      if (token !== loadToken || wc !== loadedView() || offered !== available) return;
+      if (idle !== true || items.size || wc.isCurrentlyAudible()) {
+        tell('Hay trabajo abierto. Termina la edición, la grabación o la descarga antes de actualizar.');
+        return;
+      }
+      loadHub();
+    } finally { updateBusy = false; publish(); }
+  }
+
   function setFind(value) {
     findOpen = value;
     if (!value) { view.webContents.stopFindInPage('clearSelection'); findResult = null; view.webContents.focus(); }
@@ -257,6 +344,12 @@ else {
     Menu.buildFromTemplate([
       { label: 'Adjuntar archivos…', accelerator: 'CommandOrControl+O', click: attach },
       { label: 'Descargas', accelerator: 'CommandOrControl+J', click: () => showDownloads() },
+      { label: 'Buscar en el HUB', click: () => openWorkspace('directory') },
+      { label: 'Proyectos', click: () => openWorkspace('projects') },
+      { label: 'Mi trabajo', click: () => openWorkspace('work') },
+      { label: 'Modo concentración', type: 'checkbox', checked: Boolean(focusKey), click: toggleFocusMode },
+      { label: 'Comprobar versión de la interfaz', click: () => checkInterface(true) },
+      { type: 'separator' },
       { label: 'Buscar en la conversación', accelerator: 'CommandOrControl+F', click: () => setFind(true) },
       { type: 'separator' },
       { label: 'Tamaño del texto', submenu: [
@@ -282,7 +375,7 @@ else {
       { label: 'Cambiar carpeta de descargas…', click: chooseDirectory },
       { type: 'separator' },
       { label: 'Atajos de teclado', click: () => dialog.showMessageBox(win, { type: 'info', title: 'Atajos de Hub',
-        message: 'Todo a mano', detail: 'Ctrl + O   Adjuntar archivos\nCtrl + J   Ver descargas\nCtrl + F   Buscar en la conversación\nCtrl + + / −   Tamaño del texto\nCtrl + 0   Restablecer tamaño\nCtrl + R   Recargar\nCtrl + Q   Salir\n\nTambién puedes arrastrar archivos al chat o pegar una captura con Ctrl + V.' }) },
+        message: 'Todo a mano', detail: 'Ctrl + K   Buscar en el HUB\nCtrl + Mayús + B   Concentración\nCtrl + O   Adjuntar archivos\nCtrl + J   Ver descargas\nCtrl + F   Buscar en la conversación\nCtrl + + / −   Tamaño del texto\nCtrl + 0   Restablecer tamaño\nCtrl + R   Recargar\nCtrl + Q   Salir\n\nTambién puedes arrastrar archivos al chat o pegar una captura con Ctrl + V.' }) },
       { label: `Acerca de Hub ${version}`, click: () => dialog.showMessageBox(win, { type: 'info', title: 'Hub',
         message: 'Tu equipo de agentes. Un solo espacio.', detail: `Hub para Linux · ${version}\nDescargas y adjuntos integrados en tu escritorio.\n\nLas notificaciones de la app requieren que siga abierta. La alternativa Chrome/PWA conserva Web Push.` }) },
       { type: 'separator' },
@@ -296,6 +389,12 @@ else {
     const key = input.key.toLowerCase();
     if (key === 'escape' && findOpen) { event.preventDefault(); setFind(false); return; }
     if (!control || input.alt) return;
+    if (key === 'b' && input.shift) {
+      event.preventDefault(); if (!input.isAutoRepeat) void toggleFocusMode(); return;
+    }
+    if (key === 'k' && !input.shift && event.sender === win.webContents) {
+      event.preventDefault(); if (!input.isAutoRepeat) void openWorkspace('directory'); return;
+    }
     const commands = { o: attach, j: () => showDownloads(!downloadsOpen), f: () => setFind(true),
       r: loadHub, q: () => win.close(), w: () => win.close(), '0': () => setZoom(1), '+': () => setZoom(settings.zoom + .1),
       '=': () => setZoom(settings.zoom + .1), '-': () => setZoom(settings.zoom - .1) };
@@ -303,6 +402,7 @@ else {
   }
 
   function loadHub() {
+    versionJob?.abort(); versionJob = null;
     const token = ++loadToken;
     reloadPending = true;
     loading = true; loadError = ''; view.setVisible(false); publish();
@@ -584,7 +684,10 @@ else {
       if (!hubDocument(view.webContents.getURL(), target)) {
         loading = false; loadError = 'Esta página no es el chat. Pulsa «Volver a intentar» para recuperar Hub.'; view.setVisible(false); publish(); return;
       }
+      versionJob?.abort(); versionJob = null; checkedAt = 0;
+      focusKey = ''; uiVersion = ''; available = '';
       loading = false; loadError = ''; view.setVisible(true); publish(); view.webContents.focus();
+      void checkInterface();
       // Chrome Web Push is unavailable here. Its controls must not claim that
       // notifications work with Electron closed; use the native shell instead.
       view.webContents.insertCSS('#btn-push-settings,.push-prompt{display:none!important}').catch(() => {});
@@ -616,8 +719,9 @@ else {
     win.on('unmaximize', () => { publish(); rememberWindow(); });
     for (const event of ['minimize', 'restore', 'blur']) win.on(event, publish);
     // Some window managers emit focus while still minimized; do not restore implicitly.
-    win.on('focus', () => { if (quitting) return; publish(); focusLiveView(view, quitting, !win.isMinimized() && win.isFocused()); });
-    win.webContents.on('focus', () => { if (quitting || win.isDestroyed()) return; focusLiveView(view, quitting, !win.isMinimized() && win.isFocused()); });
+    checkTimer = setInterval(() => { if (!win.isDestroyed() && !win.isMinimized()) void checkInterface(); }, 180000);
+    win.on('focus', () => { if (quitting) return; void checkInterface(); publish(); if (findOpen) return; focusLiveView(view, quitting, !win.isMinimized() && win.isFocused()); });
+    win.webContents.on('focus', () => { if (quitting || win.isDestroyed() || downloadsOpen || findOpen) return; focusLiveView(view, quitting, !win.isMinimized() && win.isFocused()); });
     function rememberWindow() {
       clearTimeout(windowTimer); windowTimer = setTimeout(() => {
         if (win.isDestroyed() || win.isMinimized()) return;
@@ -632,7 +736,7 @@ else {
           buttons: ['Seguir descargando', 'Cerrar Hub'], defaultId: 0, cancelId: 0 });
         if (answer === 0) { event.preventDefault(); return; }
       }
-      quitting = true; clearTimeout(windowTimer); clearInterval(notificationTimer); notificationEpoch++; notifier.suspend('closed');
+      quitting = true; clearInterval(checkTimer); versionJob?.abort(); clearTimeout(windowTimer); clearInterval(notificationTimer); notificationEpoch++; notifier.suspend('closed');
       for (const notification of otherNotifications) notification.close();
       otherNotifications.clear();
       settings.window = win.getNormalBounds(); settings.maximized = win.isMaximized(); saveSettings(); saveHistory();
@@ -643,7 +747,7 @@ else {
     win.webContents.on('did-finish-load', () => { shellReady = true; publish(); });
     win.once('ready-to-show', () => { if (quitting || win.isDestroyed()) return; if (settings.maximized) win.maximize(); focusHub(); layout(); });
     ipcMain.handle('hub:command', async (event, name, value) => {
-      if (event.sender.id !== win.webContents.id || event.senderFrame?.url !== shellUrl) throw new Error('Forbidden');
+      if (event.sender.id !== win.webContents.id || event.senderFrame !== win.webContents.mainFrame || event.senderFrame?.url !== shellUrl) throw new Error('Forbidden');
       try {
         switch (name) {
           case 'ready': publish(); break;
@@ -654,6 +758,10 @@ else {
           case 'folder': await openDirectory(); break;
           case 'choose-folder': await chooseDirectory(); break;
           case 'attach': await attach(); break;
+          case 'directory': case 'work': case 'projects': await openWorkspace(name); break;
+          case 'focus-mode': await toggleFocusMode(); break;
+          case 'check-interface': await checkInterface(true); break;
+          case 'update-interface': await applyInterface(); break;
           case 'menu': nativeMenu(); break;
           case 'notifications': setNotifications(value); break;
           case 'microphone': await setMicrophone(value === true); break;

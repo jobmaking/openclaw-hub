@@ -1,30 +1,42 @@
 # OpenClaw HUB
 
 A self-hosted web interface for your OpenClaw agents. Bring several gateways into
-one place, with streaming chat, conversation history, files and per-user access.
+one place, with streaming chat, conversation history, projects, search, files and
+per-user access.
 
 **Independent community project. Not an official OpenClaw product.**
-This is the community preview: a standalone **web + optional Linux desktop edition**, with the model-speed indicator from Hub 1.4.30. The interface is
-currently Spanish-first. A running OpenClaw gateway and its model configuration
-are required; this repository does not include models, API credits or a gateway.
+This is the community preview: a standalone **web + optional Linux desktop
+edition**, based on Hub 1.10.3. The interface is currently Spanish-first. A
+running OpenClaw gateway and its model configuration are required; this
+repository does not include models, API credits or a gateway.
 
 ## Features
 
 - Multiple agents/gateways, persistent conversations, history and search.
-- Collapsible session tree; derived sessions stay folded unless expanded.
+- A dedicated agent rail with stable vector marks for the bundled designs and
+  deterministic initials and tones for any other configured agent.
 - Streaming responses, native progress, pending inputs and confirmed STOP.
 - Model and reasoning controls using capabilities advertised by your gateway.
+- Global search (Ctrl/Cmd + K) for agents, titles, messages and recent work,
+  always filtered through the same permissions as the conversation list.
+- Account-scoped projects that group conversations, deliverables and decisions
+  without copying messages or sharing them with other accounts.
 - Blocking and optional questions, tool approvals and reconnect recovery.
 - Uploads, previews and authorized native deliverables.
 - **Work** gathers pending requests, active chats and recent files across the
-  agents you can already access. Read PDF, Word and Excel; view images and play
-  compatible videos without leaving the conversation or changing the original.
+  agents you can already access. Read PDF, Word, Excel and HTML safely; view
+  images and play compatible videos without leaving the conversation.
 - Zoom the photo, not the chat: pinch on mobile, use the wheel on desktop,
   or use the viewer buttons. Drag to pan and choose **Ajustar** to fit again.
 - One **⋯** menu with **Work**, **Doc** and **Skill**. The document editor and
   skill review appear only when enabled for your account and agent.
 - Optional chat-local document drafts, explicit first save and cancel, and
   export for supported layouts. [Enable Documents](docs/INSTALL.md#optional-documents).
+- Optional private reminders: due items, quiet hours and grouped notices are
+  scoped to the authenticated account and its own conversations. Disabled by
+  default; the operator configures a private policy and the optional connector.
+- Dark controls, native pickers and consistent panel surfaces, including dark
+  select menus, focus outlines and touch/accessibility fallbacks.
 - File drag-and-drop recovery, including the Linux desktop X11/XWayland file-drop path.
 - Optional voice notes and spoken replies using a local voice service you operate.
 - Scrypt password hashes, signed login cookies and per-user agent/conversation access.
@@ -32,7 +44,6 @@ are required; this repository does not include models, API credits or a gateway.
   one row for activity/progress/files, and one shared scroll area for questions.
 - Supported OpenAI subscription quotas with native conversation token totals
   in their detail view, separate from context usage; absent quota data stays hidden.
-  With no quota window, this version has no separate token-detail button.
 - Optional Workshop skill review for explicitly authorized users.
 - Responsive layout and installable PWA; optional browser notifications.
 
@@ -90,18 +101,19 @@ On Linux, `--with-deps` may need administrator access to install browser librari
 use `CHROMIUM_PATH` to select a compatible browser already installed.
 
 Tests exercise the real backend against simulated local gateways: authentication,
-user/session isolation, file boundaries, native question contracts and artifacts.
-The voice route contract is also tested with an inert local service. An isolated
-browser fixture checks clipboard and drag-and-drop recovery. Public CI also covers
-usage, model settings, skill-review authorization, mobile reading space, keyboard
+user/session isolation, account-scoped projects, private reminder turns, file
+boundaries, native question contracts and artifacts. The voice route contract and
+local realtime proxy are tested with inert local services. Isolated browser
+fixtures check clipboard and drag-and-drop recovery. Public CI also covers usage,
+model settings, skill-review authorization, mobile reading space, keyboard
 geometry and touch-scrolling questions. With FFmpeg and Google Chrome installed,
 `CHROMIUM_PATH="$(command -v google-chrome)" npm run test:viewer` adds single-menu
 checks and native playback tests with generated sample media. The same setup with
 `npm run test:zoom` checks mouse and emulated touch gestures, with a positive
-control to distinguish image magnification from browser zoom. FFmpeg is for the
-test fixture only; the Hub does not transcode. Emulation does not certify a physical IME.
-They do not use production credentials or call models. CI also builds the Docker
-image. Test fixture credentials and names are synthetic.
+control to distinguish image magnification from browser zoom. Emulation does not
+certify a physical IME or phone. They do not use production credentials or call
+models. CI also builds the Docker image. Test fixture credentials and names are
+synthetic.
 
 ## Optional Linux desktop client
 
@@ -116,9 +128,21 @@ Open **OpenClaw HUB** in the applications menu. It connects to localhost:18900 b
 default; set your own server in its private configuration. No gateway credentials
 or saved login are bundled. Requires Node 22.12+, npm and a Linux graphical desktop.
 The installer downloads the pinned Electron runtime. The desktop client
-(1.0.7-community.1) is optional
-and versioned separately; it does not start the server or include models.
+(1.1.1-community.1) is optional and versioned separately; it adds focus mode,
+workspace shortcuts, searchable downloads and a manual, guarded interface refresh.
+Its configuration, profile, launcher and application id are separate from an
+existing installation; it does not start the server or include models.
 Full setup, features and sandbox requirements: [desktop/README.md](desktop/README.md).
+
+## Optional reminders
+
+Private reminders are disabled unless the operator creates private policy files
+under `data/` with mode `0600`. Each record is tied to the authenticated account
+and its own conversation; shared chats never distribute another user's reminders,
+and an installed policy is not a credential for agents. The optional native
+connector source is under `integrations/hub-agenda/`; no policy, service token,
+mailbox, model or automation is included by default. See the
+[installation guide](docs/INSTALL.md#optional-private-reminders).
 
 ## Optional voice
 
@@ -146,9 +170,11 @@ The Hub only acts as an authenticated client of a service you operate. Without
 such a service, text chat, files and all other features continue to work.
 
 This export excludes operational data, repository history, client-specific public
-hosting profiles and production-only test/deploy
-scripts. `PANEL_TENANT` is deliberately rejected, not silently ignored. Use separate
-Hub instances and gateways for separate trust boundaries.
+hosting profiles and production-only test/deploy scripts. `PANEL_TENANT` is
+deliberately rejected, not silently ignored. The internal support
+integration and its reserved session partition are not included; every
+authorized conversation stays in the general view. Use separate Hub instances and
+gateways for separate trust boundaries.
 
 ## Contributing and license
 

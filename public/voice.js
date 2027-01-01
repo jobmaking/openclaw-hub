@@ -108,7 +108,8 @@
     if (!api || !$('btn-voice')) return;
     const button = $('btn-voice'), panel = $('voice-draft'), preferenceRow = $('voice-preferences');
     const note = draftNote();
-    button.classList.toggle('hidden', !enabled || !validContext(current));
+    const talkBusy = window.HubTalk?.busy?.() === true;
+    button.classList.toggle('hidden', !enabled || !validContext(current) || talkBusy);
     preferenceRow.classList.toggle('hidden', !enabled || !validContext(current) || !note);
     $('voice-replies').checked = preference();
     const active = isCurrent(recording?.owner) ? recording : null, getting = isCurrent(opening?.owner);
@@ -116,7 +117,7 @@
     button.setAttribute('aria-label', active ? 'Detener grabación' : 'Grabar nota de voz');
     button.title = active ? 'Detener grabación' : 'Grabar nota de voz';
     button.classList.toggle('recording', !!active); button.setAttribute('aria-pressed', String(!!active));
-    button.disabled = !active && (locked || !!getting || !!capture || !!note || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder);
+    button.disabled = !active && (locked || !!getting || !!capture || !!note || talkBusy || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder);
     const signature = JSON.stringify([scopeOf(current), !!active, !!getting, capture?.createdAt, !!capture?.transcribing, note?.id, locked]);
     if (composerSignature === signature) return;
     composerSignature = signature;
@@ -185,6 +186,7 @@
   }
   async function startRecording() {
     if (disposed || !enabled || !validContext(current) || locked || capture || draftNote() || recording || opening) return;
+    if (window.HubTalk?.busy?.()) { notice('Termina la llamada de voz antes de grabar una nota.', true); return; }
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) { notice('El micrófono necesita HTTPS y un navegador compatible.', true); return; }
     const owner = { ...current }, ticket = { owner }; opening = ticket; pauseAudio(); notice(''); changed();
     let stream;
@@ -409,8 +411,9 @@
     // Avoid accidentally capturing another app after switching away on a phone.
     document.addEventListener('visibilitychange', () => { if (document.hidden) stopRecording(); });
     window.addEventListener('hub-microphone-revoked', () => stopRecording());
+    window.addEventListener('hub-talk-state', () => renderDraft());
   }
-  window.HubVoice = { init, select, reset: () => select(null), renderDraft, busy, mountMessage, accepted, terminal, history,
+  window.HubVoice = { init, select, reset: () => select(null), renderDraft, busy, pausePlayback: pauseAudio, mountMessage, accepted, terminal, history,
     setLocked(value) { locked = !!value; renderDraft(); }, beforeHistoryRender: pauseAudio,
     async revokeMicrophone() { await stopRecording(); notice('Micrófono desactivado en el menú de la app. La nota se conserva.'); } };
 })();

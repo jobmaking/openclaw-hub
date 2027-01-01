@@ -1,5 +1,16 @@
 # Hub para Linux
 
+## 1.1.1
+
+- Compact downloads with file type, readable suffix, local start time and a keyboard-accessible folder action. No change to download permissions, storage or navigation.
+- Refine the dark title bar, filter states, focus outlines and desktop status area.
+
+## 1.1.0
+
+- Add a native focus mode (Ctrl+Shift+B) with Hub search, projects and work shortcuts.
+- Show the installed Linux version and the loaded web revision separately. Offer a manual guarded refresh when a newer interface is available; never reload for an update automatically.
+- Search and filter local downloads without discarding history. Improve focus handling in native input fields.
+
 ## 1.0.8
 
 - Keep an in-chat Documentos editor with unsaved changes when Hub is reloaded

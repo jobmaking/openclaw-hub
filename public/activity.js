@@ -85,6 +85,16 @@
     const artifactsBody = el('div', 'ha-artifacts-body'); artifacts.append(artifactsTitle, artifactsBody);
     const anchor = document.getElementById('prompts') || document.getElementById('composer');
     anchor.before(artifacts, activity, progress);
+    artifactsTitle.addEventListener('click', () => {
+      // Reopening from further down the shared scroller should start at the files.
+      if (artifacts.open || anchor.parentElement.id !== 'session-panels') return;
+      anchor.parentElement.scrollTop = 0;
+      // A folded inner list has no layout box. Reset only a manual reopen,
+      // never a deep link targeting a specific file or a live list refresh.
+      if (document.documentElement.classList.contains('hub-desk')) {
+        requestAnimationFrame(() => { if (artifacts.open) artifactsBody.scrollTop = 0; });
+      }
+    });
     const dialog = el('dialog', 'ha-diagnostics'); dialog.id = 'hub-diagnostics';
     dialog.setAttribute('aria-labelledby', 'hub-diagnostics-title');
     const header = el('header', 'ha-dialog-head');
@@ -123,11 +133,35 @@
     while (notices.size > 60) notices.delete(notices.keys().next().value);
     renderNotices();
   }
+  // Keep the full diagnostic and its actions in the detail view. Only map
+  // known machine statuses to a heading; never infer a cause from a transcript.
+  function noticeHeading(entry) {
+    const message = String(entry.message || '').trim();
+    let code = entry.code;
+    if (/^[{[]/.test(message)) {
+      try {
+        const value = JSON.parse(message);
+        code = value?.code || value?.error?.code || code;
+      } catch { /* Partial payload; use the neutral heading. */ }
+    } else if (message && !code && entry.kind !== 'connection') return message;
+    switch (String(code || '').toLowerCase()) {
+      case 'invalid_input': case 'invalid_request': return 'Solicitud no válida';
+      case 'rate_limit_exceeded': case 'rate_limit': return 'Límite de solicitudes';
+      case 'timeout': case 'etimedout': return 'Tiempo de espera agotado';
+      case 'forbidden': return 'Acceso denegado';
+    }
+    if (entry.kind === 'connection') return 'Problema de conexión';
+    return message && !/^[{[]/.test(message) ? message : 'Revisar incidencia';
+  }
+  function panelIcon(name) {
+    if (!window.HubCapabilities?.workInbox || !window.HubMarks) return null;
+    return window.HubMarks.icon(name);
+  }
   function diagnosticBlock(diagnostic, owner, open = false) {
     const block = el('details', 'ha-diagnostic');
     block.dataset.diagnosticId = diagnostic.id || '';
     block.open = open;
-    const summary = el('summary', '', diagnostic.message || 'Diagnóstico');
+    const summary = el('summary', '', noticeHeading(diagnostic));
     const body = el('div', 'ha-diagnostic-content');
     const message = el('pre', 'ha-error-message', diagnostic.message || 'Sin descripción');
     body.append(message);
@@ -166,10 +200,12 @@
     sidebar.classList.toggle('hidden', !entries.length);
     if (entries.length) {
       const last = entries[entries.length - 1];
-      sidebar.querySelector('.s-err-text').textContent = last.message;
+      const heading = noticeHeading(last);
+      sidebar.querySelector('.s-err-text').textContent = heading;
       sidebar.querySelector('.s-err-count').textContent = String(entries.length);
-      sidebar.querySelector('.s-err-icon').textContent = last.kind === 'connection' ? '🔌' : '⚠️';
-      sidebar.classList.add('crit'); sidebar.title = 'Ver detalles: ' + last.message;
+      sidebar.querySelector('.s-err-icon').replaceChildren(panelIcon('alert') || '!');
+      sidebar.setAttribute('aria-label', 'Abrir avisos: ' + entries.length + '. Último: ' + heading);
+      sidebar.classList.add('crit'); sidebar.title = 'Ver detalles: ' + heading;
     }
   }
   function clearNotices() {
@@ -270,6 +306,8 @@
     const wasOpen = nodes.progress.querySelector('details')?.open || false;
     const details = el('details', 'ha-progress-card'); details.open = wasOpen;
     const summary = el('summary', '', 'Progreso'); summary.setAttribute('aria-label', 'Progreso del agente');
+    const icon = panelIcon('steps');
+    if (icon) summary.prepend(icon);
     const body = el('div', 'ha-progress-content');
     if (card.markdown) appendProgressMarkdown(body, String(card.markdown));
     const steps = card.steps || card.plan || [];
@@ -292,13 +330,22 @@
     const snapshot = snapshots.get(currentScope());
     nodes.activity.classList.toggle('hidden', !snapshot?.runs?.length);
     // Artifacts have their own authenticated snapshot and can outlive run telemetry.
-    if (!snapshot) { nodes.progress.classList.add('hidden'); return; }
+    if (!snapshot) { nodes.progress.classList.add('hidden'); renderArtifacts(); return; }
     const current = status();
-    nodes.title.textContent = current?.label || 'Actividad del agente';
-    nodes.activity.dataset.status = current?.uncertain ? 'unknown' : current?.status || 'unknown';
-    nodes.age.textContent = current?.updatedAt ? 'Último evento · ' + clock(current.updatedAt) : '';
+    renderActivityHeader(current);
     renderTimeline(snapshot); renderProgress(snapshot); renderArtifacts();
     options.onState?.(snapshot, current);
+  }
+  function renderActivityHeader(current = status()) {
+    if (!nodes) return;
+    const unverified = current?.active && options.isRunConfirmed?.(context.agentId, context.sessionKey) === false;
+    nodes.title.textContent = (!unverified && current?.label) || 'Actividad del agente';
+    const done = !unverified && !current?.uncertain && current?.status === 'completed';
+    const icon = panelIcon(done ? 'check' : 'pulse');
+    if (icon) nodes.title.prepend(icon);
+    nodes.activity.dataset.status = unverified || current?.uncertain ? 'unknown' : current?.status || 'unknown';
+    nodes.age.textContent = current?.updatedAt ? 'Último evento · ' + clock(current.updatedAt) : '';
+    nodes.title.parentElement.title = [nodes.title.textContent, nodes.age.textContent].filter(Boolean).join(' · ');
   }
   function queueRender() {
     if (renderQueued) return;
@@ -320,6 +367,11 @@
   }
   function consumeEvent(message) {
     if (message.type === 'activity' || message.type === 'activity_snapshot') { accept(message.snapshot, message.agentId, message.sessionKey); return true; }
+    // A disconnected tab can miss the only invalidation for a saved delivery.
+    if ((message.type === 'hello' || (message.type === 'gw' && message.connected && message.agentId === context.agentId)) &&
+        context.sessionKey && artifactCache.has(currentScope()) && !artifactSignalTimer) {
+      artifactSignalTimer = scheduleArtifactRefresh(100, navigation);
+    }
     if (message.type === 'artifacts_changed') {
       if (message.agentId === context.agentId && message.sessionKey === context.sessionKey) {
         // A later rewrite may keep the same messageId; debounce bursts, not IDs.
@@ -361,7 +413,9 @@
     clearArtifactRefreshes();
     request?.abort(); artifactRequest?.abort(); progressSignature = ''; artifactSignature = '';
     if (nodes) { nodes.activity.open = false; nodes.artifacts.open = false; }
+    artifactCache.delete(currentScope());
     render(); if (!agentId || !sessionKey) return;
+    void loadArtifacts(version);
     request = new AbortController();
     const query = new URLSearchParams({ agent: agentId, key: sessionKey });
     try {
@@ -373,7 +427,6 @@
     } catch (error) {
       if (error.name !== 'AbortError' && version === navigation) connection(false);
     }
-    if (version === navigation) loadArtifacts(version);
   }
   function connection(connected) {
     for (const [key, snapshot] of snapshots) snapshots.set(key, { ...snapshot, connected, stale: !connected });
@@ -388,15 +441,16 @@
       const response = await fetch('/api/artifacts?' + new URLSearchParams({ agent: context.agentId, key: context.sessionKey }), { cache: 'no-store', signal: controller.signal });
       const result = await response.json(); if (version !== navigation || key !== currentScope() || controller.signal.aborted || readSequence !== artifactReadSequence) return;
       const artifacts=Array.isArray(result.artifacts)?result.artifacts:[];
-      artifactCache.set(key, { sessionId: result.sessionId||null, artifacts, error: response.ok ? null : result.error });
+      artifactCache.set(key, { sessionId: result.sessionId||null, artifacts, partial: !!result.partial, error: response.ok ? null : result.error || 'No se pudieron consultar los entregables' });
       while (artifactCache.size > 40) artifactCache.delete(artifactCache.keys().next().value);
       renderArtifacts();
       if(response.ok&&!result.partial || [401,403,404,409].includes(response.status))
-        artifactViewer?.closeMediaIfStale(result.sessionId,artifacts.filter(file=>file.downloadSupported===true&&mediaFormat(file)).map(file=>file.id));
+        artifactViewer?.closeArtifactIfStale(result.sessionId,artifacts.filter(file=>file.downloadSupported===true&&attachmentFormat(file)).map(file=>file.id));
     } catch (error) { if (error.name !== 'AbortError' && version === navigation && key === currentScope() && readSequence === artifactReadSequence) { artifactCache.set(key, { artifacts: [], error: 'No se pudieron consultar los entregables' }); renderArtifacts(); } }
   }
   let artifactEditor=null, viewerAssets=null, artifactViewer=null;
-  function mediaFormat(file){
+  function attachmentFormat(file){
+    if(window.HubCapabilities?.artifactHtml===true&&file?.htmlPreview===true)return 'html';
     return window.HubCapabilities?.artifactMedia===true&&['image','video'].includes(file?.mediaKind)?file.mediaKind:null;
   }
   function previewFormat(artifact) {
@@ -411,10 +465,10 @@
   }
   function loadArtifactViewer(){
     if(viewerAssets)return viewerAssets;
-    const sheet=document.createElement('link');sheet.rel='stylesheet';sheet.href='/artifact-viewer.css?v=5';
+    const sheet=document.createElement('link');sheet.rel='stylesheet';sheet.href='/artifact-viewer.css?v=6';
     const css=new Promise((resolve,reject)=>{sheet.onload=resolve;sheet.onerror=reject;});
     document.head.append(sheet);
-    viewerAssets=Promise.all([css,import('./artifact-viewer.mjs?v=6')]).then(([,mod])=>artifactViewer=mod)
+    viewerAssets=Promise.all([css,import('./artifact-viewer.mjs?v=7')]).then(([,mod])=>artifactViewer=mod)
       .catch(error=>{sheet.remove();viewerAssets=null;throw error;});
     return viewerAssets;
   }
@@ -452,15 +506,94 @@
     requestAnimationFrame(()=>{if(row.isConnected&&pickedArtifact?.id===id){row.focus({preventScroll:true});row.scrollIntoView({block:'nearest'});}});
     return true;
   }
+  function downloadLink(artifact, title) {
+    const link = el('a', 'ha-button', 'Descargar');
+    link.href = '/api/artifact-download?' + new URLSearchParams({ agent: context.agentId, key: context.sessionKey, id: artifact.id });
+    link.setAttribute('aria-label', 'Descargar ' + title);
+    link.download = artifact.fileName || title;
+    return link;
+  }
+
+  // A MEDIA line is delivery intent, never permission to read the agent's disk.
+  // Reuse the current inventory, including delayed invalidations. Keep neither
+  // file paths nor references to discarded chat elements in persistent state.
+  const chatFiles = new WeakMap();
+  function chatAttachment(name, { agent, key, sessionId, seq }) {
+    const card = el('div', 'file-card chat-delivery');
+    const title = el('span', 'f-name', name); title.title = name;
+    const detail = el('span', 'delivery-detail');
+    detail.setAttribute('role', 'status');
+    const label = el('span', 'delivery-label'); label.append(title, detail);
+    card.append(el('span', 'f-icon', '📄'), label);
+    chatFiles.set(card, { name, agent, key, sessionId, seq, detail });
+    syncChatAttachment(card);
+    return card;
+  }
+  function syncChatAttachment(card) {
+    const ref = chatFiles.get(card);
+    if (!ref) return;
+    const { name, agent, key, sessionId, seq, detail } = ref;
+    const listing = artifactCache.get(currentScope());
+    const wrongChat = agent !== context.agentId || key !== context.sessionKey;
+    const enabled = !wrongChat && window.HubCapabilities?.artifacts !== false;
+    const verified = enabled && sessionId && listing?.sessionId === sessionId && !listing.error && !listing.partial;
+    const matches = verified ? listing.artifacts.filter(f => f.fileName === name && f.title === name) : [];
+    const file = matches.length === 1 && matches[0].downloadSupported === true && matches[0].id ? matches[0] : null;
+    const oldAction = card.querySelector('button, a');
+    const focused = oldAction && oldAction === document.activeElement;
+    oldAction?.remove();
+    let action;
+    // Managed media can be on the answer or the immediately following delivery
+    // mirror. Other mentions of this name are not a basis for a direct download.
+    if (file && Number.isSafeInteger(seq) && (file.messageSeq === seq || file.messageSeq === seq + 1)) {
+      detail.textContent = '';
+      action = downloadLink(file, name);
+    } else if (file || matches.length > 1) {
+      detail.textContent = file ? 'Hay una entrega con este nombre' : 'Hay varias versiones';
+      action = button('Ver en Entregables', () => {
+        const latest = artifactCache.get(currentScope());
+        if (!card.isConnected || agent !== context.agentId || key !== context.sessionKey ||
+            latest?.sessionId !== sessionId || latest.error || latest.partial) return;
+        if (file) return revealArtifact(file.id, sessionId, latest);
+        nodes.artifacts.open = true;
+        nodes.artifactsTitle.focus();
+      }, 'Ver ' + name + ' en Entregables');
+    } else {
+      detail.textContent = !enabled ? 'Entrega no disponible' :
+        !listing ? 'Consultando Entregables…' : listing.error || listing.partial ? 'No se pudo verificar la entrega' :
+        !verified ? 'Vuelve a abrir la conversación' : matches.length ? 'Sin descarga disponible' :
+        ref.checked ? 'No figura en Entregables. Pide al agente que lo adjunte de nuevo.' : 'Aún no figura en Entregables';
+      if (enabled) {
+        action = button('Comprobar', async () => {
+          if (agent !== context.agentId || key !== context.sessionKey || !card.isConnected) return;
+          const version = navigation;
+          action.disabled = true;
+          detail.textContent = 'Consultando Entregables…';
+          await loadArtifacts(version);
+          if (version !== navigation || !card.isConnected || !action.isConnected) return;
+          ref.checked = true;
+          syncChatAttachment(card);
+        }, 'Comprobar entrega de ' + name);
+      }
+    }
+    if (action) {
+      card.append(action);
+      if (focused) action.focus({ preventScroll: true });
+    }
+  }
   function renderArtifacts() {
     if (!nodes) return;
     const result = artifactCache.get(currentScope());
     const signature = currentScope() + '|' + safeJson(result);
     if (artifactSignature === signature) return;
     artifactSignature = signature;
+    for (const card of document.querySelectorAll('#messages .chat-delivery')) syncChatAttachment(card);
     nodes.artifacts.classList.toggle('hidden', !result?.artifacts?.length && !result?.error);
     nodes.artifactsBody.replaceChildren(); if (!result) return;
+    nodes.artifactsTitle.title = 'Entregables de este chat';
     nodes.artifactsTitle.textContent = 'Entregables' + (result.artifacts.length ? ' · ' + result.artifacts.length : '');
+    const icon = panelIcon('files');
+    if (icon) nodes.artifactsTitle.prepend(icon);
     if (result.error) { nodes.artifactsBody.append(el('p', 'ha-empty', result.error), button('Reintentar', () => loadArtifacts())); return; }
     for (const artifact of result.artifacts) {
       const row = el('div', 'ha-artifact');
@@ -469,22 +602,20 @@
       const title = artifact.title || artifact.fileName || artifact.name || 'Archivo';
       row.append(el('span', 'ha-artifact-title', title));
       if (artifact.downloadSupported !== false && artifact.id) {
-        const link = el('a', 'ha-button', 'Descargar');
-        link.href = '/api/artifact-download?' + new URLSearchParams({ agent: context.agentId, key: context.sessionKey, id: artifact.id });
-        link.setAttribute('aria-label', 'Descargar ' + title); link.download = artifact.fileName || title;
+        const link = downloadLink(artifact, title);
         const actions=el('div','ha-artifact-actions');actions.append(link);
         const editor=artifactEditor;
-        const media=mediaFormat(artifact), format=media||previewFormat(artifact);
-        const selection=media?(result.sessionId?{agent:context.agentId,key:context.sessionKey,sessionId:result.sessionId}:null):editor;
+        const scoped=attachmentFormat(artifact), format=scoped||previewFormat(artifact);
+        const selection=scoped?(result.sessionId?{agent:context.agentId,key:context.sessionKey,sessionId:result.sessionId}:null):editor;
         if(format&&selection?.agent===context.agentId&&selection.key===context.sessionKey&&selection.sessionId){
-          const label={pdf:'Ver PDF',xlsx:'Ver Excel',image:'Ver imagen',video:'Ver vídeo'}[format];
+          const label={pdf:'Ver PDF',xlsx:'Ver Excel',image:'Ver imagen',video:'Ver vídeo',html:'Ver HTML'}[format];
           const preview=button(label,async()=>{
             const scope=currentScope(), version=navigation;
             const valid=()=>{
               if(scope!==currentScope()||version!==navigation)return false;
-              if(!media)return artifactEditor===editor;
+              if(!scoped)return artifactEditor===editor;
               const listing=artifactCache.get(scope);
-              return !listing?.error&&listing?.sessionId===selection.sessionId&&listing.artifacts.some(file=>file.id===artifact.id&&file.downloadSupported===true&&mediaFormat(file)===media);
+              return !listing?.error&&listing?.sessionId===selection.sessionId&&listing.artifacts.some(file=>file.id===artifact.id&&file.downloadSupported===true&&attachmentFormat(file)===scoped);
             };
             if(!valid())return;
             preview.disabled=true;
@@ -547,13 +678,14 @@
   }
   window.HubActivity = Object.freeze({
     init(value = {}) { options = { ...options, ...value }; mount(); render(); },
-    select, consumeEvent, connection, status, enhanceMessages, openDiagnostics, clearNotices,
+    select, consumeEvent, connection, status, renderActivityHeader, enhanceMessages, openDiagnostics, clearNotices,
     refreshArtifacts: () => loadArtifacts(),
-    setArtifactEditor, revealArtifact, renderWorkArtifact, mediaFormat, openChatImage,
+    setArtifactEditor, revealArtifact, renderWorkArtifact, attachmentFormat, openChatImage, chatAttachment,
     resetArtifacts(){artifactViewer?.closePreview();artifactCache.clear();void select(null,null);},
     reportError: addDiagnostic,
-    guardTerminal(message) {
+    guardTerminal(message, confirmedRunId) {
       if (message.terminal === false || message.diagnostic?.terminal === false) return false;
+      if (confirmedRunId && message.runId) return message.runId === confirmedRunId;
       const snapshot = snapshots.get(scope(message.agentId, message.sessionKey));
       return !(snapshot?.activeRunId && message.runId && snapshot.activeRunId !== message.runId);
     },

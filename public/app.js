@@ -11,14 +11,12 @@ const state = {
   sessions: [],
   sessionsError: null,
   historyLoading: false,
-  contextWindow: 262144,
   current: null,          // session key
   running: false,
   runningByKey: {},       // "agentId|sessionKey" -> bool
   agentBusy: {},          // agentId -> nº de turnos activos conocidos por el gateway
   finishedByKey: {},      // "agentId|sessionKey" -> {at,type} para el "Listo" reciente
   runSinceByKey: {},      // "agentId|sessionKey" -> ts del lanzamiento (para no apagar un turno recien lanzado)
-  lastEventByKey: {},     // "agentId|sessionKey" -> ts de la ultima senal recibida del gateway
   pendingFiles: [],
   showAll: false,
   showOthers: false,      // ver cron/subagentes/canal en vez de las sesiones propias
@@ -80,6 +78,8 @@ let modelSettingsEpoch = 0;
 let modelSettingsPending = null;
 let modelProviderDraft = null;
 let modelSettingsNotice = null;
+let exactContext = null;
+let contextRefresh = null;
 // Navigation responses belong to one view, even if two agents share session keys.
 let chatNavigationVersion = 0;
 let sessionListVersion = 0;
@@ -91,6 +91,33 @@ const uploadingByKey = new Map();
 const questionDrafts = new Map();
 const asyncQuestionDrafts = new Map();
 const streamSequences = new Map();
+const liveRunSignals = new Map(); // same monotonic clock as queue requestedAt
+const settledRunIds = new Set();
+let lastRunHintCheck = -Infinity;
+let openRunProbe = null;
+
+function noteLiveRunSignal(agent, key) {
+  const scope = rk(agent, key);
+  liveRunSignals.delete(scope);
+  liveRunSignals.set(scope, performance.now());
+  if (liveRunSignals.size > 300) liveRunSignals.delete(liveRunSignals.keys().next().value);
+}
+function runReadStillCurrent(scope, requestedAt) {
+  return (liveRunSignals.get(scope) ?? -Infinity) <= requestedAt;
+}
+function settledRunKey({agentId, sessionKey, runId}) { return JSON.stringify([agentId, sessionKey, runId]); }
+function isSettledRun(message) { return !!message.runId && settledRunIds.has(settledRunKey(message)); }
+function hasPendingRunIntent(agent, key) {
+  return pendingSends.has(rk(agent, key)) || !!window.HubQueue?.hasPending(agent, key) || !!window.HubQueue?.hasUnconfirmed(agent, key);
+}
+function confirmRunHint(agent, key) {
+  // List rows and cached activity are hints. Reuse the native queue read,
+  // coalescing repeated hints while the user is drafting.
+  const now = performance.now();
+  if (agent !== state.agent || key !== state.current || state.running || now - lastRunHintCheck < 2500) return;
+  lastRunHintCheck = now;
+  void window.HubQueue?.refresh(agent, key);
+}
 const historyReadVersions = new Map();
 let historyReadSequence = 0;
 const historyPages = new Map();
@@ -100,7 +127,8 @@ const asyncQuestionRefreshQueue = new Map();
 const asyncQuestionRefreshReads = new Map();
 const asyncQuestionEpochs = new Map();
 const asyncQuestionInvalidations = new Set();
-let deferredFinalHistory = null;
+let liveHistory = null;
+const deliveredFinals = new Map();  // Current view only; preserve live text until the history can replace it.
 let sessionSearchMode = 'titles';
 let sessionSearchVersion = 0;
 let sessionSearchState = { agent: null, query: '', results: [], loading: false, error: null };
@@ -128,7 +156,8 @@ function isObservedIdle(agentId, key, observed = window.HubActivity?.status(agen
   if (RUN.agent === agentId && RUN.key === key && RUN.runId && observed.runId && RUN.runId !== observed.runId) return false;
   return true;
 }
-const isRunning = (s) => !!s && !isObservedIdle(state.agent, s.key) && !!(state.runningByKey[rk(state.agent, s.key)] || s.hasActiveRun);
+const isRunning = (s) => !!s && (s.key === state.current ? state.running
+  : !isObservedIdle(state.agent, s.key) && !!(state.runningByKey[rk(state.agent, s.key)] || s.hasActiveRun));
 // Una sesión falló en su último turno: mostrar indicador de error
 const isFailed = (s) => s ? !!s.lastRunFailed : false;
 const FINISHED_TTL_MS = 10 * 60 * 1000;
@@ -170,16 +199,23 @@ window.HubQueue?.configure({
   busy: (agent, key) => !!state.runningByKey[rk(agent, key)], notice: message => toast(message),
   onSnapshot(agent, key, snapshot, observation) {
     const scope = rk(agent, key), latest = window.HubQueue?.latestAdmission(agent, key);
-    const stopSettled = settleStopFromSnapshot(agent, key, snapshot, observation);
-    if (snapshot.hasActiveRun === true) setRunning(agent, key, true);
-    else if (snapshot.available === true && snapshot.hasActiveRun === false && !window.HubQueue?.hasPending(agent, key)
-        && !window.HubQueue?.hasUnconfirmed(agent, key) && !pendingSends.has(scope)
-        && (stopSettled || !latest || Date.now() - latest.at >= 2500)) {
-      const wasRunning = state.runningByKey[scope];
-      setRunning(agent, key, false);
-      if (wasRunning && state.agent === agent && state.current === key) reloadFinalMessages(key);
+    const current = state.agent === agent && state.current === key;
+    if (!runReadStillCurrent(scope, observation.requestedAt)) {
+      if (current) updateComposerState();
+      return;
     }
-    if (state.agent === agent && state.current === key) updateComposerState();
+    const stopSettled = settleStopFromSnapshot(agent, key, snapshot, observation);
+    const activeIds = (snapshot.activeRunIds || []).filter(runId => !isSettledRun({agentId: agent, sessionKey: key, runId}));
+    if (snapshot.hasActiveRun === true && (!snapshot.activeRunIds?.length || activeIds.length)) {
+      setRunning(agent, key, true);
+      if (current && !RUN.runId && activeIds.length === 1 && !pendingSends.has(scope)) RUN.runId = activeIds[0];
+    } else if (snapshot.hasActiveRun === false && !hasPendingRunIntent(agent, key)
+        && (stopSettled || !latest || Date.now() - latest.at >= 2500)) {
+      acceptNativeIdle(agent, key);
+    } else if (current && snapshot.hasActiveRun == null) {
+      verifyOpenRun(agent, key, true);
+    }
+    if (current) updateComposerState();
   },
 });
 
@@ -212,7 +248,7 @@ function renderErrors() {
   el.classList.toggle('hidden', !state.errors.length);
   if (!state.errors.length) { el.classList.remove('warn', 'crit'); return; }
   const last = state.errors[state.errors.length - 1];
-  el.querySelector('.s-err-icon').textContent = last.type === 'conn' ? '🔌' : '⚠️';
+  el.querySelector('.s-err-icon').textContent = last.type === 'conn' ? 'Sin conexión' : 'Aviso';
   el.querySelector('.s-err-count').textContent = state.errors.length;
   el.querySelector('.s-err-text').textContent =
     state.errors.length > 1
@@ -241,27 +277,55 @@ async function initPush() {
   if (Notification.permission === 'granted') await savePushSubscription();
 }
 
+let registeredFor=null;
 async function savePushSubscription() {
+  const owner=state.user;
   try {
-    if (!swReg) swReg = await navigator.serviceWorker.ready;
+    if(!owner || !pushSupported() || Notification.permission!=='granted')return false;
+    if (!swReg) swReg = await navigator.serviceWorker.register('/sw.js');
     const r = await hubFetch('/api/push-key').then(x => x.json());
-    if (!r.publicKey) return;
+    if (!r.publicKey || state.user!==owner) return false;
     const appKey = urlB64ToUint8Array(r.publicKey);
     let sub = await swReg.pushManager.getSubscription();
     if (!sub) sub = await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: appKey });
     const j = sub.toJSON();
-    await hubFetch('/api/push-sub', {
+    if(owner!==state.user)return false;
+    const result=await hubFetch('/api/push-sub', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpoint: j.endpoint, keys: j.keys }),
     });
-  } catch (e) { console.warn('[push] no se pudo guardar la suscripción:', e.message); }
+    if(!result.ok || owner!==state.user)return false;
+    registeredFor=owner;return true;
+  } catch { return false; }
+}
+
+// A device preview is local, never sent through the account's push subscribers.
+async function agendaDevice(mode,owner,signal){
+  const live=()=>!signal.aborted && owner===state.user && !$('app').classList.contains('hidden');
+  if(!live() || !pushSupported())return 'unsupported';
+  try {
+    let permission=Notification.permission;
+    if(mode==='enable' && permission==='default')permission=await Notification.requestPermission();
+    if(!live() || permission!=='granted')return permission;
+    if(mode==='enable')return await savePushSubscription() && live()?'ready':'failed';
+    if(mode==='test'){
+      const reg=swReg || await navigator.serviceWorker.getRegistration();
+      if(!live() || !reg?.active || !reg.showNotification)return 'failed';
+      await reg.showNotification('HUB · Prueba de aviso',{
+        body:'Prueba local de Recordatorios. No hay ninguna tarea nueva.',
+        tag:'hub-agenda-preview',data:{url:'/#agenda'},icon:'/icons/hub-v2/icon-192.png'
+      });
+      return 'tested';
+    }
+    return registeredFor===owner?'ready':'granted';
+  }catch{return 'failed';}
 }
 
 async function askPushPermission() {
   if (!pushSupported()) { toast('Este navegador no soporta notificaciones'); return; }
   try {
     const perm = await Notification.requestPermission();
-    if (perm === 'granted') { toast('🔔 Avisos activados en este dispositivo'); await savePushSubscription(); }
+    if (perm === 'granted') toast(await savePushSubscription()?'Avisos activados en este dispositivo':'No se pudo registrar este dispositivo');
     else toast('Notificaciones no concedidas');
   } catch { toast('No se pudo pedir el permiso'); }
 }
@@ -290,6 +354,7 @@ async function applyBranding() {
   const h1 = document.querySelector('.login-card h1'); if (h1 && b.name) h1.textContent = b.name;
   const sub = document.querySelector('.login-sub'); if (sub && b.welcomeLine) sub.textContent = b.welcomeLine;
   const brand = document.querySelector('.brand'); if (brand) brand.textContent = `${b.emoji || ''} ${b.name || ''}`.trim();
+  window.HubMarks?.mount(b);
   // Chip de versión discreto en el pie del sidebar (patrón LengIA)
   const ver = $('sb-version');
   if (ver && b.version) {
@@ -318,11 +383,27 @@ async function boot() {
   $('me-name').textContent = me.user;
   $('login-view').classList.add('hidden');
   $('app').classList.remove('hidden');
-  if(window.HubCapabilities?.workInbox===true)void enableWorkInbox(me.user);
+  // Reserve cold notification navigation before the drawer can push a history entry.
+  const agendaLaunch=me.agenda===true && location.hash==='#agenda' && window.HubCapabilities?.workInbox===true;
+  if(!agendaLaunch && window.HubCapabilities?.workInbox===true)void enableWorkInbox(me.user,me.agenda===true);
+  if (window.HubCapabilities?.workInbox === true) {
+    $('hub-shortcuts').hidden = false;
+    $('hub-search-trigger').hidden = !window.HubGlobalSearch;
+    $('hub-projects-trigger').hidden = !window.HubProjects;
+    window.HubGlobalSearch?.start();
+    window.HubProjects?.start();
+  }
   cleanDrafts();
   connectWs();
   initPush();
-  await loadAgents();
+  if(agendaLaunch){
+    pendingAgendaOwner=me.user;
+    try{await loadAgents();}
+    finally{
+      if(pendingAgendaOwner===me.user)pendingAgendaOwner=null;
+      if(state.user===me.user)void enableWorkInbox(me.user,true);
+    }
+  }else await loadAgents();
 }
 
 // ---------------------------------------------------------------------------
@@ -417,10 +498,21 @@ function scheduleAgentsReload() {
   }, 400);
 }
 
+let agentsReadVersion = 0;
+let agentsAppliedVersion = 0;
 async function loadAgents() {
-  const r = await hubFetch('/api/agents').then(r => r.json()).catch(() => null);
-  if (!r || !r.agents) return;
+  const version = ++agentsReadVersion, user = state.user;
+  const r = await hubFetch('/api/agents', {cache:'no-store', signal:AbortSignal.timeout(15000)})
+    .then(r => r.ok ? r.json() : null).catch(() => null);
+  if (version <= agentsAppliedVersion || user !== state.user) return;
+  if (!Array.isArray(r?.agents) || r.error) {
+    if (!state.agent && version === agentsReadVersion) showReadProblem('agents');
+    return;
+  }
+  if (!state.agent && !r.agents.length) showReadProblem('empty');
+  agentsAppliedVersion = version;
   state.agents = r.agents;
+  window.HubGlobalSearch?.catalogChanged();
   window.HubWorkInbox?.catalogChanged?.();
   syncDocuments();
   const busy = Object.fromEntries(r.agents.map(a => [a.id, Math.max(0, Number(a.working) || 0)]));
@@ -450,6 +542,11 @@ async function loadAgents() {
 
 function renderAgents() {
   const el = $('agent-strip');
+  const selected = el.querySelector('.agent-chip.active')?.dataset.agentId;
+  const scroll = [el.scrollLeft, el.scrollTop];
+  const focusId = el.contains(document.activeElement) && document.activeElement.dataset.agentId;
+  const marks = window.HubCapabilities?.workInbox && window.HubMarks;
+  if (marks) marks.activate(curAgent());
   el.innerHTML = '';
   for (const a of state.agents) {
     const d = document.createElement('button');
@@ -458,7 +555,14 @@ function renderAgents() {
     d.setAttribute('aria-pressed', String(a.id === state.agent));
     const busy = a.connected && (state.agentBusy[a.id] || 0) > 0;
     d.title = a.connected ? `${a.name} — ${a.role || ''}${busy ? ' · trabajando' : ''}` : `${a.name} — sin conexión${a.error ? ': ' + a.error : ''}`;
-    d.innerHTML = `<span class="a-emoji">${a.emoji || '🤖'}</span><span class="a-name">${esc(a.name)}</span>`;
+    const label = document.createElement('span'); label.className = 'a-name'; label.textContent = a.name;
+    if (marks) {
+      d.style.setProperty('--ink',marks.color(a));
+      d.append(marks.mark(a.id),label);
+    } else {
+      const image = document.createElement('span');image.className = 'a-emoji';image.textContent = a.emoji || '🤖';
+      d.append(image,label);
+    }
     if (busy) {
       d.classList.add('busy');
       const live = document.createElement('span');
@@ -475,11 +579,21 @@ function renderAgents() {
     }
     d.addEventListener('click', () => selectAgent(a.id));
     el.appendChild(d);
+    if (marks && focusId === a.id) d.focus({preventScroll:true});
+  }
+  if (marks) el.scrollTo(...scroll);
+  if (marks && selected !== state.agent) {
+    const active = el.querySelector('.agent-chip.active');
+    if (active && el.clientHeight) {
+      const view=el.getBoundingClientRect(),r=active.getBoundingClientRect();
+      if(r.bottom>view.bottom || r.top<view.top)el.scrollTop+=r.top-view.top-(view.height-r.height)/2;
+      if(r.right>view.right || r.left<view.left)el.scrollLeft+=r.left-view.left-(view.width-r.width)/2;
+    }
   }
 }
 
-async function selectAgent(id, restoreKey = null, exact = null) {
-  if (state.agent === id && !restoreKey) { renderAgents(); return; }
+async function selectAgent(id, restoreKey = null, exact = null, retry = false) {
+  if (!retry && state.agent === id && !restoreKey) { renderAgents(); return; }
   saveDraft();
   const navigationVersion = ++chatNavigationVersion;
   // En móvil, cambiar de agente NO debe cerrar el cajón: desde el selector interesa
@@ -494,6 +608,7 @@ async function selectAgent(id, restoreKey = null, exact = null) {
   window.HubSkillReview?.refresh();
   reportedFailed.clear();   // cambiar de agente: resetear notificaciones de fallo
   state.current = null;
+  clearContextReading();
   syncDocuments();
   state.historyLoading = false;
   state.pendingFiles = [];
@@ -520,9 +635,9 @@ async function selectAgent(id, restoreKey = null, exact = null) {
   setGw(!!a?.connected);
   // Limpiar sesiones viejas y mostrar carga inmediatamente
   const list = $('session-list');
-  list.innerHTML = '<div class="sidebar-loading">⏳ Cargando…</div>';
+  list.innerHTML = '<div class="sidebar-loading">Cargando conversaciones…</div>';
   state.sessions = [];
-  renderEmpty();
+  renderEmpty(true);
   renderPrompts();
   let listRead = loadSessions();
   for (;;) {
@@ -533,8 +648,9 @@ async function selectAgent(id, restoreKey = null, exact = null) {
     // Restore only after the newest read, without erasing the remembered chat.
     listRead = sessionListOperation;
   }
+  if (state.sessionsError && !exact) return; // A failed read must never overwrite the remembered chat.
   if (exact && restoreKey) {
-    if (exact.valid()) await selectSession(restoreKey,{label:exact.title});
+    if (exact.valid()) await selectSession(restoreKey,{label:exact.title,anchor:exact.anchor});
     return;
   }
   // Un aviso o la última posición pueden apuntar a una sesión de Central.
@@ -552,11 +668,17 @@ async function selectAgent(id, restoreKey = null, exact = null) {
   else if (lastByAgent[id] && state.sessions.some(s => s.key === lastByAgent[id])) targetKey = lastByAgent[id];
   else if (state.sessions.length) targetKey = state.sessions[0].key;
   if (targetKey) await selectSession(targetKey);
-  else savePos();
+  else if (!state.sessionsError) { savePos(); renderEmpty(); }
 }
 
 function showLogin() {
-  window.HubWorkInbox?.reset();
+  window.HubGlobalSearch?.reset();
+  window.HubProjects?.reset();
+  $('hub-shortcuts').hidden = true;
+  clearContextReading();
+  window.HubWorkInbox?.reset();registeredFor=null;
+  const bell=$('btn-push-settings');
+  if(bell){bell.title='Notificaciones de este dispositivo';bell.setAttribute('aria-label',bell.title);bell.classList.toggle('hidden',!pushSupported());}
   window.HubDocuments?.context(null);
   window.HubActivity?.resetArtifacts();
   setWorkHeader(false);
@@ -564,6 +686,7 @@ function showLogin() {
   window.HubUsage?.reset();
   window.HubModelSpeed?.reset();
   window.HubVoice?.reset();
+  window.HubTalk?.reset();
   window.HubQueue?.reset();
   $('login-view').classList.remove('hidden');
   $('app').classList.add('hidden');
@@ -585,6 +708,7 @@ $('btn-logout').addEventListener('click', async () => {
   window.HubModelSpeed?.reset();
   saveDraft();
   window.HubVoice?.reset();
+  window.HubTalk?.reset();
   try {
     const sub = await swReg?.pushManager.getSubscription();
     if (sub) await hubFetch('/api/push-sub', { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ endpoint: sub.endpoint }) });
@@ -596,6 +720,7 @@ $('btn-logout').addEventListener('click', async () => {
 // ---------------------------------------------------------------------------
 // Mobile drawer
 // ---------------------------------------------------------------------------
+let pendingAgendaOwner=null;
 const isMobile = () => window.matchMedia('(max-width: 820px)').matches;
 function openNav() {
   if (document.body.classList.contains('nav-open')) return;
@@ -695,14 +820,10 @@ function connectWs() {
     if (state.agent && state.current) sendWatch(state.agent, state.current);
     setGw(!!curAgent()?.connected);
     if (socketWasOpen && state.agent) {
-      const agent = state.agent, key = state.current;
       refreshKnownAsyncQuestions();
       loadAgents();
-      loadSessions().then(() => {
-        if (state.agent !== agent || state.current !== key || !key) return;
-        if (state.historyLoading) selectSession(key);
-        else reloadFinalMessages(key);
-      });
+      loadSessions();
+      reloadFinalMessages(state.current, { verifyRun: true, retryUnchanged: true });
     }
     socketWasOpen = true;
   };
@@ -711,17 +832,12 @@ function connectWs() {
     if (m.type === 'hello' && m.user && m.user !== state.user) { location.reload(); return; }
     window.HubQueue?.consumeEvent(m);
     if (['artifacts_changed','sessions','final','aborted','error'].includes(m.type)) window.HubWorkInbox?.invalidate();
-    if (window.HubActivity?.consumeEvent(m)) return;
-    // Sello de actividad REAL por sesion (delta/tool/phase/observer/usage), NO
-    // cualquier mensaje: `sessions`/`agent`/`question`/`approval` llevan
-    // agentId+sessionKey pero NO son señal de que el turno siga vivo — sellarlos
-    // hacia que reconcileRuns() creyera para siempre "acaba de llegar algo" y
-    // la barra nunca se apagaba aunque el gateway dijera hasActiveRun=false.
-    if (m.agentId && m.sessionKey &&
-        (m.type === 'delta' || m.type === 'tool' || m.type === 'phase' ||
-         m.type === 'observer' || m.type === 'usage')) {
-      state.lastEventByKey[rk(m.agentId, m.sessionKey)] = Date.now();
+    // The artifact module also consumes this invalidation. It can be the
+    // only notification that an assistant reply was saved to the transcript.
+    if (m.type === 'artifacts_changed' && m.agentId === state.agent && m.sessionKey === state.current) {
+      reloadFinalMessages(m.sessionKey, { verifyRun: true, retryUnchanged: true });
     }
+    if (window.HubActivity?.consumeEvent(m)) return;
     if (m.type === 'hello') {
       window.HubModelSpeed?.reconnect();
       for (const agent of m.agents || []) {
@@ -733,6 +849,7 @@ function connectWs() {
     else if (m.type === 'gw') {
       if (!m.agentId || m.agentId === state.agent) setGw(m.connected);
       if (!m.connected) addError('Sin conexión con el Gateway', 'conn');
+      else if (m.agentId === state.agent || !m.agentId) reloadFinalMessages(state.current, { verifyRun: true });
     }
     else if (m.type === 'sessions') {
       invalidateAsyncSessionQuestions(m);
@@ -743,7 +860,8 @@ function connectWs() {
       if (!m.agentId || m.agentId === state.agent) scheduleSessionListRefresh(250);
     }
     else if (m.type === 'model_speed_changed') window.HubModelSpeed?.changed(m);
-    else if (m.type === 'models' || m.type === 'agent') loadAgents();
+    else if (m.type === 'model_speed_reasoning' && !isSettledRun(m)) window.HubModelSpeed?.reasoning(m);
+    else if (m.type === 'models' || m.type === 'agent') scheduleAgentsReload();
     else if (m.type === 'delta') onDelta(m);
     else if (m.type === 'tool') onToolEvent(m);
     else if (m.type === 'phase') onPhaseEvent(m);
@@ -759,7 +877,7 @@ function connectWs() {
       state.sessionError = { msg: `${agentName}: ${m.error || 'Error al enviar'}`, key: m.sessionKey, agentId: m.agentId, time: Date.now() };
       setRunning(m.agentId, m.sessionKey, false);
       addError(`${agentName}: ${m.error || 'Error al enviar'}`, 'error', m.diagnostic, m);
-      if (m.agentId === state.agent && m.sessionKey === state.current) addMsg('system', '⚠️ ' + (m.error || 'Error al enviar'));
+      if (m.agentId === state.agent && m.sessionKey === state.current) addMsg('system', 'Aviso: ' + (m.error || 'Error al enviar'));
     }
     else if (m.type === 'send_accepted') {
       handleSendResult(m, true);
@@ -803,6 +921,7 @@ document.addEventListener('visibilitychange', () => {
   resumeFromBackground(awayMs);
 });
 window.addEventListener('online', () => resumeFromBackground(0));
+window.addEventListener('focus', () => { if (!document.hidden) resumeFromBackground(0); });
 window.addEventListener('pageshow', (e) => { if (e.persisted) resumeFromBackground(1e9); });
 
 function resumeFromBackground(awayMs) {
@@ -817,19 +936,16 @@ function resumeFromBackground(awayMs) {
     for (const job of [...pendingSends.values()]) recoverSend(job, 'Se interrumpió la confirmación del envío. El borrador sigue guardado.', true);
     try { if (ws) { ws.onclose = null; ws.onmessage = null; ws.close(); } } catch {}
     state.ws = null;
-    // Al reconectar WS, los eventos de run que ocurrieron mientras no estabas
-    // ya no llegarán. Resetear toda la maquinaria para que no quede stale.
-    state.runningByKey = {};
-    state.running = false;
-    state.sessionError = null;
-    RUN.startedAt = 0;
-    endRun();  // oculta la barra de estado si estaba visible
+    window.HubQueue?.connection(false);
+    window.HubActivity?.connection(false);
+    setGw(false);
     connectWs();
   }
-  // Al volver, siempre traer la verdad del gateway (hasActiveRun) y reconciliar.
   if (state.agent) {
     loadSessions();
-    if (state.current) selectSession(state.current);
+    // Recover in place: do not replace the composer, scroll or search context.
+    if (state.current) window.HubQueue?.refresh(state.agent, state.current);
+    reloadFinalMessages(state.current, { verifyRun: true });
   }
 }
 
@@ -847,7 +963,8 @@ function installSessionBrowseUI() {
       modes.appendChild(button);
     }
     const results = document.createElement('div'); results.id = 'session-search-results'; results.className = 'session-search-results hidden'; results.setAttribute('aria-label', 'Resultados en mensajes');
-    filter.after(modes, results);
+    filter.after(modes);
+    $('session-list').before(results);
     filter.setAttribute('aria-controls', 'session-search-results session-list');
   }
   const titles = document.querySelector('.head-titles');
@@ -873,13 +990,21 @@ function installSessionBrowseUI() {
   const controls = $('model-controls');
   if (controls && !$('model-summary')) {
     const summary = document.createElement('button'); summary.type = 'button'; summary.id = 'model-summary'; summary.className = 'model-summary'; summary.setAttribute('aria-controls', 'model-controls'); summary.setAttribute('aria-expanded', 'false');
-    summary.addEventListener('click', () => { const open = !controls.classList.contains('expanded'); controls.classList.toggle('expanded', open); summary.setAttribute('aria-expanded', String(open)); });
+    summary.addEventListener('click', () => setModelExpanded(!controls.classList.contains('expanded')));
     controls.before(summary);
   }
   const foot = document.querySelector('.sidebar-foot');
   if (foot && !$('btn-push-settings')) {
     const push = document.createElement('button'); push.type = 'button'; push.id = 'btn-push-settings'; push.title = 'Notificaciones de este dispositivo'; push.setAttribute('aria-label', push.title); push.textContent = '🔔'; push.classList.toggle('hidden', !pushSupported());
     push.addEventListener('click', () => {
+      if(window.HubWorkInbox?.agendaEnabled()){
+        const owner=state.user;
+        const openSettings=()=>{if(owner===state.user)window.HubWorkInbox?.openSettings();};
+        if(isMobile() && history.state?.hubNav && document.body.classList.contains('nav-open')){
+          window.addEventListener('popstate',openSettings,{once:true});closeNav();
+        }else openSettings();
+        return;
+      }
       try { localStorage.removeItem('hub.push.dismissed'); } catch {}
       pushPromptShown = false; renderPushPrompt(true);
     });
@@ -888,27 +1013,63 @@ function installSessionBrowseUI() {
   renderSessionSearch(); renderRename(); renderModelSummary();
 }
 
+function setModelExpanded(open) {
+  $('model-controls').classList.toggle('expanded', open);
+  renderModelSummary();
+}
+
 function renderModelSummary() {
   const summary = $('model-summary'), controls = $('model-controls');
   if (!summary || !controls) return;
   summary.classList.toggle('hidden', !state.current || controls.classList.contains('hidden'));
   const selected = id => $(id)?.selectedOptions?.[0]?.textContent || '';
   const provider = selected('provider-select'), model = selected('model-select'), effort = selected('effort-select');
+  const agent = curAgent(), scope = rk(state.agent, state.current);
+  const session = modelSettings.get(scope) || (state.sessions || []).find(item => item.key === state.current);
+  const activeRef = session?.modelRef || '';
+  const modelInfo = (agent?.models || []).find(item => modelReference(item) === activeRef);
+  const shortModel = modelInfo ? (modelInfo.name || modelInfo.alias || modelInfo.id)
+    : model.replace(/\s*·\s*[\d.,]+\s*[kKmMgG]?/, '').replace(/\s*·\s*Auto$/, '').trim();
   const text = [provider, model, effort].filter(Boolean).join(' · ');
-  const primary = document.createElement('span'); primary.className = 'model-summary-primary'; primary.textContent = (controls.classList.contains('expanded') ? '▴ ' : '▾ ') + ([provider, model].filter(Boolean).join(' · ') || 'Modelo y esfuerzo');
+  const chevron = document.createElement('span'); chevron.className = 'model-summary-chevron'; chevron.textContent = '›'; chevron.setAttribute('aria-hidden', 'true');
+  const primary = document.createElement('span'); primary.className = 'model-summary-primary'; primary.textContent = shortModel ? 'Modelo · ' + [provider, shortModel].filter(Boolean).join(' · ') : 'Modelo y esfuerzo';
   const detail = document.createElement('span'); detail.className = 'model-summary-detail';
   const settingsStatus = $('model-settings-status');
   detail.textContent = settingsStatus && !settingsStatus.classList.contains('hidden') ? settingsStatus.textContent : 'Esfuerzo: ' + (effort || 'Auto');
-  summary.replaceChildren(primary, detail);
+  summary.replaceChildren(chevron, primary, detail);
   summary.title = text; summary.setAttribute('aria-label', 'Ajustes de esta sesión: ' + text);
   summary.classList.toggle('error', $('model-settings-status')?.classList.contains('error'));
   summary.setAttribute('aria-expanded', String(controls.classList.contains('expanded')));
+  syncModelEntry();
 }
 
+function updateFilterSummary() {
+  const label = $('filter-summary'), query = state.filter.trim(), full = sessionSearchMode === 'messages';
+  const search = sessionSearchState;
+  const pending = full && (search.loading || search.agent !== state.agent || search.query !== query);
+  const count = full ? (pending ? '…' : search.error || search.indexing ? '?' : search.results.length + (search.truncated ? '+' : ''))
+    : ($('session-list').dataset.matchCount || 0) + ' de ' + state.sessions.length;
+  const scope = full ? 'Mensajes' : 'Títulos';
+  const summary = query ? scope + ' · ' + count + ' · ' + query : full ? 'Buscar en mensajes' : 'Filtros y búsqueda';
+  if (label.textContent !== summary) label.textContent = summary;
+  label.title = summary;
+  $('filter-clear').hidden = !query && !full;
+  $('sidebar').classList.toggle('filter-active', !!query || full);
+}
+$('filter-clear').addEventListener('click', () => {
+  clearTimeout(filterDebounce); sessionSearchVersion++;
+  state.filter = ''; sessionSearchMode = 'titles';
+  sessionSearchState = { agent:state.agent, query:'', results:[], loading:false, error:null };
+  $('session-search-results').replaceChildren(); delete $('session-search-results').dataset.signature;
+  $('s-filter').value = ''; renderSessions();
+  $('session-tabs-toggle').closest('.sessions-wrap').scrollTop = 0;
+  ($('session-tabs-toggle').getAttribute('aria-expanded') === 'true' ? $('s-filter') : $('session-tabs-toggle')).focus();
+});
 function renderSessionSearch() {
   const input = $('s-filter'), modes = $('session-search-modes'), box = $('session-search-results');
   if (!input || !box || !modes) return;
   if (!supports('messageSearch')) sessionSearchMode = 'titles';
+  updateFilterSummary();
   modes.classList.toggle('hidden', !supports('messageSearch'));
   const full = sessionSearchMode === 'messages';
   input.placeholder = full ? 'Buscar en todos los mensajes…' : 'Buscar título de sesión…';
@@ -1063,16 +1224,24 @@ async function readSessionList() {
   const url = `/api/sessions?agent=${encodeURIComponent(state.agent)}`
     + (state.showAll ? '&all=1' : '')
     + (state.showOthers ? '&kind=others' : state.sessionView === 'central' ? '&kind=central' : '');
-  const r = await hubFetch(url).then(r => r.json()).catch(() => null);
+  const r = await hubFetch(url, {cache:'no-store',signal:AbortSignal.timeout(20000)})
+    .then(r => r.ok ? r.json() : null).catch(() => null);
   if (agentId !== state.agent || listVersion !== sessionListVersion) return;
   if (!r || r.error || !Array.isArray(r.sessions)) {
     state.sessionsError = r?.error || 'No se pudo conectar con el servidor';
     renderSessionsNotice();
+    if (!state.current && !state.sessions.length) showReadProblem('sessions');
     renderSessions();
     return;
   }
+  if (!state.current && $('messages').querySelector('[data-failed-read="sessions"]')) {
+    if (r.sessions.length) {
+      $('messages').innerHTML = '<div class="empty-hint"><strong>Conversaciones disponibles</strong><div>Elige una conversación para continuar.</div></div>';
+    } else renderEmpty();
+  }
   state.sessionsError = null;
   renderSessionsNotice();
+  const previousRow = state.sessions.find(session => session.key === state.current);
   state.sessions = r.sessions;
   if (settingsEpoch === modelSettingsEpoch && !modelSettingsPending) {
     for (const session of state.sessions) {
@@ -1091,24 +1260,30 @@ async function readSessionList() {
   if (state.current) {
     const cur = state.sessions.find(s => s.key === state.current);
     if (cur && isFailed(cur) && !isRunning(cur)) {
-      state.sessionError = { msg: '❌ El último turno falló', key: state.current, agentId: state.agent, time: Date.now() };
+      state.sessionError = { msg: 'El último turno falló', key: state.current, agentId: state.agent, time: Date.now() };
       const el = $('run-status');
       el.classList.remove('hidden', 'done');
       el.classList.add('error');
       el.querySelector('.rs-dots').style.display = 'none';
-      el.querySelector('.rs-text').textContent = `⚠️ ${state.sessionError.msg}`;
+      el.querySelector('.rs-text').textContent = `Aviso: ${state.sessionError.msg}`;
     }
   }
   renderSessions();
   const currentRow = state.sessions.find(session => session.key === state.current);
+  if (currentRow?.hasActiveRun === true) confirmRunHint(agentId, currentRow.key);
   // Solo la lectura automática (sin marcador manual) se resuelve mientras la
   // conversación está abierta. Un "no leído" manual se conserva hasta abrirla
   // de nuevo, como en el Control UI.
   if (currentRow && currentRow.unread && currentRow.markedUnreadAt == null && !document.hidden) {
     acknowledgeUnread(agentId, currentRow.key, currentRow);
   }
-  updateCtx();
   renderModels();
+  // Paged and filtered lists need not contain the conversation that is open.
+  if (state.current && !currentRow) refreshModelSettings(agentId, state.current);
+  else if (currentRow && previousRow && contextSignature(currentRow) !== contextSignature(previousRow)) {
+    // The list is a hint, not a newer reading of this conversation's context.
+    scheduleContextRefresh(agentId, state.current);
+  }
   reconcileRuns();   // el gateway ya dijo quién tiene turno activo: ajustar la barra
 }
 
@@ -1167,7 +1342,10 @@ function setSessionView(view) {
 
 $('session-tabs-toggle').addEventListener('click', () => {
   const button = $('session-tabs-toggle');
-  button.setAttribute('aria-expanded', String(button.getAttribute('aria-expanded') !== 'true'));
+  const open = button.getAttribute('aria-expanded') !== 'true';
+  button.setAttribute('aria-expanded', String(open));
+  // The filters live at the start of the same scrollport as the conversation list.
+  button.closest('.sessions-wrap').scrollTop = 0;
 });
 
 $('tab-hub')?.addEventListener('click', () => setSessionView('general'));
@@ -1208,7 +1386,7 @@ function renderSessionsNotice() {
   text.title = state.sessionsError;
   const retry = document.createElement('button');
   retry.textContent = 'Reintentar';
-  retry.addEventListener('click', () => loadSessions());
+  retry.addEventListener('click', retrySessionRead);
   notice.append(text, retry);
 }
 
@@ -1244,6 +1422,7 @@ function effortLabel(level) {
 }
 
 function renderModels() {
+  updateCtx();
   window.HubUsage?.sync();
   window.HubModelSpeed?.sync();
   const controls = $('model-controls');
@@ -1257,7 +1436,8 @@ function renderModels() {
   const activeRef = s?.modelRef || '';
   const activeModel = models.find(model => modelReference(model) === activeRef);
   const activeProvider = s?.modelProvider || activeModel?.provider || '';
-  const draft = modelProviderDraft?.scope === scope ? modelProviderDraft.provider : null;
+  const draft = modelProviderDraft?.scope === scope && models.some(model => model.provider === modelProviderDraft.provider)
+    ? modelProviderDraft.provider : null;
   const provider = draft ?? activeProvider;
   const preview = provider !== activeProvider;
   // Settings describe the model, not current execution. That cached snapshot
@@ -1271,14 +1451,16 @@ function renderModels() {
   if (!provider) providerOptions.unshift({ value: '', label: 'Cargando…' });
   syncModelSelect($('provider-select'), providerOptions, provider, busy || unavailable || locked || !models.length,
     locked ? lockedNote : 'API / proveedor del modelo');
-  const modelOptions = models.filter(model => model.provider === provider)
-    .sort((left, right) => (left.alias || left.name || left.id).localeCompare(right.alias || right.name || right.id, 'es', { numeric: true }))
-    .map(model => ({ value: modelReference(model), label: (locked && modelReference(model) === activeRef ? '🔒 ' : '') + (model.alias ? model.alias + ' · ' : '') + (model.name || model.id)
+  const providerModels = models.filter(model => model.provider === provider);
+  const modelOptions = providerModels.sort((left, right) => (left.alias || left.name || left.id).localeCompare(right.alias || right.name || right.id, 'es', { numeric: true }))
+    .map(model => ({ value: modelReference(model), disabled: model.available === false,
+      label: (locked && modelReference(model) === activeRef ? 'Bloqueado · ' : '') + (model.alias ? model.alias + ' · ' : '') + (model.name || model.id)
       + (model.contextWindow ? ' · ' + fmtK(model.contextWindow) : '')
-      + (!preview && modelReference(model) === activeRef && !s?.modelOverrideSource ? ' · Auto' : '') }));
+      + (!preview && modelReference(model) === activeRef && !s?.modelOverrideSource ? ' · Auto' : '')
+      + (model.available === false ? ' · No disponible' : '') }));
   if (preview) modelOptions.unshift({ value: '', label: 'Elige un modelo…', disabled: true });
   else if (!modelOptions.some(option => option.value === activeRef)) {
-    modelOptions.unshift({ value: activeRef, label: (locked ? '🔒 ' : '') + (s?.model || 'Cargando…'), disabled: true });
+    modelOptions.unshift({ value: activeRef, label: (locked ? 'Bloqueado · ' : '') + (s?.model || 'Cargando…'), disabled: true });
   }
   syncModelSelect($('model-select'), modelOptions, preview ? '' : activeRef, busy || unavailable || locked || !models.length,
     locked ? lockedNote : (s?.modelOverrideSource === 'user' ? 'Modelo fijado para esta sesión: ' : 'Modelo efectivo de esta sesión: ') + activeRef);
@@ -1298,8 +1480,10 @@ function renderModels() {
   const notice = modelSettingsNotice?.scope === scope ? modelSettingsNotice : null;
   const status = $('model-settings-status');
   const text = modelSettingsPending ? 'Guardando cambios…' : notice?.error ? notice.error
-    : preview ? 'Elige un modelo para cambiar de API.' : !a.connected ? 'Sin conexión con el agente.'
-    : !s ? 'Cargando ajustes…' : state.running ? 'Podrás cambiar los ajustes al terminar el turno.' : '';
+    : !a.connected ? 'Sin conexión con el agente.' : !s ? 'Cargando ajustes…'
+    : state.running ? 'Podrás cambiar los ajustes al terminar el turno.'
+    : !locked && providerModels.length && providerModels.every(model => model.available === false) ? 'Este proveedor no está disponible ahora. El catálogo se actualiza automáticamente.'
+    : preview ? 'Elige un modelo para cambiar de API.' : '';
   status.textContent = text;
   status.classList.toggle('hidden', !text);
   status.classList.toggle('error', !!notice?.error && !modelSettingsPending);
@@ -1308,28 +1492,34 @@ function renderModels() {
 }
 
 async function refreshModelSettings(agentId = state.agent, key = state.current) {
-  if (!supports('modelSettings') || !agentId || !key) return;
-  const scope = rk(agentId, key);
-  const epoch = modelSettingsEpoch;
-  if (modelSettingsReads.get(scope)?.epoch === epoch) return modelSettingsReads.get(scope).promise;
+  if (!supports('modelSettings') || !state.user || !agentId || !key) return null;
+  const scope = rk(agentId, key), epoch = modelSettingsEpoch, navigation = chatNavigationVersion, user = state.user;
+  const pending = modelSettingsReads.get(scope);
+  if (pending?.epoch === epoch && pending.navigation === navigation && pending.user === user) return pending.promise;
+  const isCurrent = () => state.user === user && state.agent === agentId && state.current === key
+    && chatNavigationVersion === navigation && modelSettingsEpoch === epoch;
   const readVersion = ++modelSettingsReadSequence;
   const promise = (async () => {
     try {
-      const response = await hubFetch('/api/session-settings?agent=' + encodeURIComponent(agentId) + '&key=' + encodeURIComponent(key));
+      const response = await hubFetch('/api/session-settings?' + new URLSearchParams({ agent: agentId, key }), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
       const result = await response.json();
       if (!response.ok || !result.settings) throw new Error(result.error || 'No se pudieron leer los ajustes');
-      if (epoch !== modelSettingsEpoch) return;
-      if ((modelSettingsReadVersions.get(scope) || 0) > readVersion) return;
-      modelSettings.set(scope, result.settings);
-      modelSettingsReadVersions.set(scope, readVersion);
+      if (!isCurrent()) return null;
+      if (Object.hasOwn(result.settings, 'contextWindowTokens')) exactContext = { settings: result.settings, epoch, navigation, user, scope };
+      if ((modelSettingsReadVersions.get(scope) || 0) <= readVersion) {
+        modelSettings.set(scope, result.settings);
+        modelSettingsReadVersions.set(scope, readVersion);
+      }
+      return result.settings;
     } catch (error) {
-      if (epoch === modelSettingsEpoch) modelSettingsNotice = { scope, error: error.message };
+      if (isCurrent()) modelSettingsNotice = { scope, error: error.message };
+      return null;
     } finally {
-      if (modelSettingsReads.get(scope)?.epoch === epoch) modelSettingsReads.delete(scope);
-      if (rk(state.agent, state.current) === scope) renderModels();
+      if (modelSettingsReads.get(scope)?.readVersion === readVersion) modelSettingsReads.delete(scope);
+      if (isCurrent()) renderModels();
     }
   })();
-  modelSettingsReads.set(scope, { epoch, promise });
+  modelSettingsReads.set(scope, { epoch, navigation, user, readVersion, promise });
   return promise;
 }
 
@@ -1370,7 +1560,8 @@ $('provider-select').addEventListener('change', event => {
   renderModels();
 });
 $('model-select').addEventListener('change', event => {
-  if (event.target.value) saveModelSettings({ model: event.target.value });
+  const option = event.target.selectedOptions[0];
+  if (option?.value && !option.disabled && !event.target.disabled) saveModelSettings({ model: option.value });
 });
 $('effort-select').addEventListener('change', event => saveModelSettings({ thinkingLevel: event.target.value || null }));
 $('model-reset').addEventListener('click', () => {
@@ -1429,6 +1620,7 @@ function renderSessions() {
   const match = (s) => !q || (sessionTitle(s) + ' ' + (s.snippet || '') + ' ' + (s.label || '')).toLowerCase().includes(q);
   const byKey = new Map(state.sessions.map(s => [s.key, s]));
   const visible = new Set(state.sessions.filter(match).map(s => s.key));
+  $('session-list').dataset.matchCount = String(visible.size);
   if (q) {
     for (const key of [...visible]) {
       const visited = new Set([key]);
@@ -1533,7 +1725,7 @@ function renderSessions() {
     main.className = 's-main';
     const label = document.createElement('span');
     label.className = 's-label' + (s.unread ? ' unread' : '');
-    if (s.pinned) { const p = document.createElement('span'); p.className = 's-pin'; p.textContent = '📌 '; label.appendChild(p); }
+    if (s.pinned) { const p = document.createElement('span'); p.className = 's-pin'; p.append(window.HubMarks?.icon('pin') || '• '); label.appendChild(p); }
     // Indicador de error (fallo del LLM, timeout, etc.)
     if (isFailed(s)) { const f = document.createElement('span'); f.className = 's-fail'; f.textContent = '❌ '; label.appendChild(f); }
     // Marcador: esta sesión tiene una pregunta esperando tu clic (antes se escondía
@@ -1541,7 +1733,7 @@ function renderSessions() {
     const nAsk = Object.values(state.questions).filter(x => x.agentId === state.agent && x.sessionKey === s.key).length;
     if (nAsk) {
       const qm = document.createElement('span');
-      qm.className = 's-ask'; qm.textContent = '❓ ';
+      qm.className = 's-ask'; qm.textContent = 'Pendiente · ';
       qm.title = nAsk + ' pregunta' + (nAsk === 1 ? '' : 's') + ' esperando respuesta';
       label.appendChild(qm);
     }
@@ -1617,9 +1809,10 @@ function renderSessions() {
     // Botón fijar/desfijar
     const pin = document.createElement('button');
     pin.className = 's-pin-btn';
-    pin.textContent = '📌';
+    pin.append(window.HubMarks?.icon('pin') || '•');
     pin.classList.toggle('on', !!s.pinned);
     pin.title = s.pinned ? 'Desfijar sesión' : 'Fijar sesión arriba';
+    pin.setAttribute('aria-label',pin.title);
     pin.addEventListener('click', async (e) => {
       e.stopPropagation();
       const newPinned = !s.pinned;
@@ -1632,12 +1825,12 @@ function renderSessions() {
         s.pinned = newPinned;  // optimista: actualizar inmediato sin esperar loadSessions
         pin.classList.toggle('on', newPinned);
         renderSessions();  // refresca orden (pinned arriba)
-        toast(newPinned ? '📌 Fijada' : '🔓 Desfijada');
+        toast(newPinned ? 'Conversación fijada' : 'Conversación desfijada');
       } catch (e) { toast('Error al fijar: ' + (e.message || e)); }
     });
     right.appendChild(pin);
     const del = document.createElement('button');
-    del.className = 's-del'; del.textContent = '🗑'; del.title = 'Borrar sesión';
+    del.className = 's-del'; del.append(window.HubMarks?.icon('trash') || '×'); del.title = 'Borrar sesión'; del.setAttribute('aria-label',del.title);
     del.addEventListener('click', async (e) => {
       e.stopPropagation();
       if (!supports('sessionDeletion')) return;
@@ -1732,13 +1925,25 @@ async function selectSession(key, options = {}) {
   const historyVersion = ++historyReadSequence;
   historyReadVersions.set(rk(agentId, key), historyVersion);
   const questionEpoch = asyncQuestionEpochs.get(rk(agentId, key));
+  const sameChat = state.current === key;
   state.current = key;
+  clearContextReading();
+  state.historyLoading = true;
+  state.sessionError = null;
+  if (!sameChat) {
+    setModelExpanded(false);
+    lastRunHintCheck = -Infinity;
+    clearTimeout(RUN.doneTimer);
+    // Do not carry another chat's live display or replay the cached status.
+    setRunningUI(pendingSends.has(rk(agentId, key)));
+  }
   syncDocuments(true);
   window.HubVoice?.select(voiceContext());
-  window.HubActivity?.select(agentId, key);
-  state.historyLoading = true;
+  window.HubTalk?.select(voiceContext());
   renameEditing = null;
-  deferredFinalHistory = null;
+  if (liveHistory) clearTimeout(liveHistory.timer);
+  liveHistory = null;
+  deliveredFinals.clear();
   const page = { agentId, key, messages: [], loading: false, nextOffset: null, totalMessages: null, hasMore: false, focused: !!options.anchor, anchor: options.anchor || null };
   historyPages.set(rk(agentId, key), page);
   while (historyPages.size > 12) historyPages.delete(historyPages.keys().next().value);
@@ -1759,20 +1964,28 @@ async function selectSession(key, options = {}) {
   const a = curAgent();
   $('chat-title').textContent = options.label || (s ? sessionTitle(s) : 'Conversación');
   $('chat-title').title = $('chat-title').textContent;
-  $('chat-sub').textContent = a ? `${a.emoji} ${a.name}${a.role ? ' · ' + a.role : ''}` : '';
+  const destination = $('chat-sub');
+  destination.textContent = a ? [window.HubCapabilities?.workInbox ? '' : a.emoji, a.name].filter(Boolean).join(' ') : '';
+  destination.classList.toggle('has-destination', !!a);
+  if (a && window.HubCapabilities?.workInbox && window.HubMarks) destination.prepend(HubMarks.mark(a.id));
+  if (a?.role) {
+    const role = document.createElement('span'); role.className = 'agent-role';
+    role.textContent = ' · ' + a.role; destination.append(role);
+  }
   $('composer').classList.remove('hidden');
   const box = $('messages');
   box.innerHTML = '<div class="msg system history-loading" role="status">Cargando historial…</div>';
   sendWatch(agentId, key);
   window.HubQueue?.select(agentId, key);
+  window.HubActivity?.select(agentId, key);
   renderPrompts();
-  setRunningUI(isRunning(s));
   const selector = options.anchor || (hasKnownPendingAsyncQuestions(agentId, key) ? { includeQuestions: 1 } : {});
   const r = await fetchHistoryPage(agentId, key, selector);
   if (navigationVersion !== chatNavigationVersion || state.agent !== agentId || state.current !== key || historyReadVersions.get(rk(agentId, key)) !== historyVersion) return;
   if (!options.anchor && asyncQuestionEpochs.get(rk(agentId, key)) !== questionEpoch) return selectSession(key, options);
   state.historyLoading = false;
   updateComposerState();
+  flushDeferredFinalHistory();
   if (!r || r.error || !Array.isArray(r.messages)) { showHistoryFailure(r?.error); return; }
   const liveBubble = state.streamBubble;
   const liveText = state.streamText;
@@ -1781,10 +1994,11 @@ async function selectSession(key, options = {}) {
   if (!page.focused) syncAsyncHistory(agentId, key, r);
   // Secuencia compartida con reloadFinalMessages (ver renderHistorySequence)
   renderHistorySequence(box, r.messages);
+  restoreDeliveredFinals(box, r.messages);
   renderHistoryPager(page);
   // El historial vivo ya cargó: confirmar la lectura que el usuario tiene delante.
   if (s) acknowledgeUnread(agentId, key, s);
-  if (isRunning(s)) {
+  if (state.running) {
     if (liveBubble) {
       state.streamBubble = liveBubble; state.streamText = liveText;
       renderRich(liveBubble.body, liveText); setBubblePhase();
@@ -1793,20 +2007,18 @@ async function selectSession(key, options = {}) {
     } else startStreamBubble();
   }
   for (const job of pendingSends.values()) if (job.agentId === agentId && job.key === key && !job.bubble.el.isConnected) box.appendChild(job.bubble.el);
-  setRunningUI(isRunning(s));
-  // Si la sesión falló y no estamos en ejecución, mostrar el error en la barra
-  if (isFailed(s) && !isRunning(s)) {
-    state.sessionError = { msg: '❌ El último turno falló', key, agentId: state.agent, time: Date.now() };
+  // History may finish after a live transition: it never changes run state.
+  if (isFailed(s) && !state.running && !$('run-status').classList.contains('done')) {
+    state.sessionError = { msg: 'El último turno falló', key, agentId: state.agent, time: Date.now() };
     // Pintar error directamente en la barra de estado (sin endRun, que compara RUN.key)
     const el = $('run-status');
     el.classList.remove('hidden', 'done');
     el.classList.add('error');
     el.querySelector('.rs-dots').style.display = 'none';
-    el.querySelector('.rs-text').textContent = `⚠️ ${state.sessionError.msg}`;
+    el.querySelector('.rs-text').textContent = `Aviso: ${state.sessionError.msg}`;
   } else {
     state.sessionError = null;
   }
-  updateCtx();
   renderModels();
   // Suscribir la sesión en el gateway: sin esto no llegan los eventos de herramienta
   // NI el 'final' del turno (y la barra se queda "trabajando" para siempre).
@@ -1838,13 +2050,13 @@ async function fetchHistoryPage(agent, key, selector = {}) {
   const query = new URLSearchParams({ agent, key });
   for (const field of ['offset', 'messageId', 'sessionId', 'includeQuestions']) if (selector[field] !== undefined) query.set(field, String(selector[field]));
   try {
-    const response = await hubFetch('/api/history-page?' + query, { cache: 'no-store' });
+    const response = await hubFetch('/api/history-page?' + query, { cache: 'no-store', signal: AbortSignal.timeout(15000) });
     let result;
     try { result = await response.json(); } catch { result = null; }
     // Static-fork/older servers keep working, but cannot pretend to page or open
     // a search anchor. Network/gateway failures never silently become emptiness.
     if ((response.status === 404 || response.status === 405 || (response.ok && !result?.error && !Array.isArray(result?.messages))) && selector.offset === undefined && !selector.messageId) {
-      const legacy = await hubFetch('/api/history?' + new URLSearchParams({ agent, key }), { cache: 'no-store' });
+      const legacy = await hubFetch('/api/history?' + new URLSearchParams({ agent, key }), { cache: 'no-store', signal: AbortSignal.timeout(15000) });
       const body = await legacy.json();
       return legacy.ok ? { ...body, paginationAvailable: false, hasMore: false, nextOffset: null } : { error: body.error || 'No se pudo cargar el historial' };
     }
@@ -1881,6 +2093,7 @@ function rememberHistoryPage(page, result, older) {
     page.nextOffset = Math.max(0, page.nextOffset + result.totalMessages - previousTotal);
   }
   page.totalMessages = Number.isSafeInteger(result.totalMessages) ? result.totalMessages : null;
+  if (!older) page.liveTail = result.messages;
   page.sessionId = result.sessionId || page.sessionId || null;
   if (page.agentId === state.agent && page.key === state.current) syncDocuments(page.focused === true);
   if (result.anchor) page.anchor = result.anchor;
@@ -1951,25 +2164,60 @@ function focusHistoryAnchor(page, id) {
   state.pinned = false; updateLatestButton();
 }
 
-function renderEmpty() {
+// Read recovery is separate from session creation; do not replay messages or drop drafts.
+function showReadProblem(kind) {
+  if (state.current || $('app').classList.contains('hidden')) return;
+  const agents = kind !== 'sessions';
+  const title = kind === 'empty' ? 'No tienes agentes asignados' : agents
+    ? 'No se pudieron cargar tus agentes' : 'No se pudieron cargar tus conversaciones';
+  const hint = document.createElement('div');
+  hint.className = 'empty-hint'; hint.dataset.failedRead = kind;
+  const label = document.createElement('strong');
+  label.setAttribute('role','alert'); label.textContent = title;
+  const detail = document.createElement('div');
+  detail.textContent = kind === 'empty' ? 'Comprueba con tu equipo si necesitas acceso.'
+    : 'Comprueba la conexión y vuelve a intentarlo. No hace falta crear otro chat.';
+  const retry = document.createElement('button');
+  retry.type = 'button'; retry.className = 'empty-retry'; retry.textContent = 'Reintentar';
+  retry.onclick = async () => {
+    if (retry.disabled || state.current) return;
+    retry.disabled = true;
+    try { if (agents) await loadAgents(); else await retrySessionRead(); }
+    finally { retry.disabled = false; }
+  };
+  hint.append(label, detail, retry); $('messages').replaceChildren(hint);
+}
+function retrySessionRead() {
+  if (!state.agent) return loadAgents();
+  if (state.current || state.sessions.length || state.showOthers || state.sessionView === 'central' || state.filter || state.showAll) return loadSessions();
+  const saved = loadPos();
+  return selectAgent(state.agent, (saved?.agent === state.agent && saved.key) || lastByAgent[state.agent] || null, null, true);
+}
+function renderEmpty(loading = false) {
   syncDocuments(true);
   window.HubUsage?.reset();
   window.HubModelSpeed?.reset();
   window.HubVoice?.reset();
+  window.HubTalk?.reset();
   window.HubQueue?.select(null, null);
   const a = curAgent();
-  $('chat-title').textContent = a ? `${a.emoji} ${a.name}` : 'Elige un agente';
-  $('chat-sub').textContent = a ? (a.connected ? (a.role || '') : '⚠️ sin conexión') : '';
+  $('chat-title').textContent = a ? (window.HubCapabilities?.workInbox ? a.name : [a.emoji,a.name].filter(Boolean).join(' ')) : 'Elige un agente';
+  $('chat-sub').classList.remove('has-destination');
+  $('chat-sub').textContent = a ? (a.connected ? (a.role || '') : 'Sin conexión') : '';
   $('model-controls').classList.add('hidden');
   renderModelSummary();
-  $('ctx-meter').classList.add('hidden');
+  updateCtx();
   $('composer').classList.add('hidden');
   renderRename();
-  if (isMobile()) openNav();   // sin sesión abierta, muestra la lista
-  const hint = a
-    ? `<div class="big" aria-hidden="true">${a.emoji || '🤖'}</div><strong>Un nuevo punto de partida.</strong><div>${esc(a.name)}${a.role ? ' · ' + esc(a.role) : ''}<br>Abre una conversación y seguimos desde aquí.</div><button type="button" class="empty-start">＋ Nueva conversación</button>`
-    : `<div class="big" aria-hidden="true">${state.branding?.emoji || '🧭'}</div><strong>Tu equipo, conectado.</strong><div>Elige un agente para empezar una conversación.</div>`;
+  if (isMobile() && !pendingAgendaOwner && !window.HubWorkInbox?.visible()) openNav();   // sin sesión abierta, muestra la lista
+  const hint = loading ? '<div role="status">Cargando conversaciones…</div>' : a
+    ? `<div class="big" aria-hidden="true">${esc(a.emoji || '🤖')}</div><strong>Un nuevo punto de partida.</strong><div>${esc(a.name)}${a.role ? ' · ' + esc(a.role) : ''}<br>Abre una conversación y seguimos desde aquí.</div><button type="button" class="empty-start">＋ Nueva conversación</button>`
+    : `<div class="big" aria-hidden="true">${esc(state.branding?.emoji || '🧭')}</div><strong>Tu equipo, conectado.</strong><div>Elige un agente para empezar una conversación.</div>`;
   $('messages').innerHTML = `<div class="empty-hint">${hint}</div>`;
+  if (window.HubCapabilities?.workInbox && window.HubMarks) {
+    const logo = $('messages').querySelector('.empty-hint .big');
+    if (logo) logo.replaceChildren(a ? HubMarks.mark(a.id) : HubMarks.icon('layers'));
+  }
   $('messages').querySelector('.empty-start')?.addEventListener('click', createSession);
   updateLatestButton();
 }
@@ -1977,20 +2225,86 @@ function renderEmpty() {
 // ---------------------------------------------------------------------------
 // Context meter
 // ---------------------------------------------------------------------------
+function contextReading() {
+  if (!state.current) return null;
+  const scope = rk(state.agent, state.current);
+  // List replicas may lag even after a later request. They may seed the meter
+  // on open, but cannot overwrite this view's exact latest native reading.
+  if (exactContext?.scope === scope && exactContext.user === state.user && exactContext.navigation === chatNavigationVersion
+      && exactContext.epoch === modelSettingsEpoch) return exactContext.settings;
+  const row = state.sessions.find(s => s.key === state.current);
+  const settings = modelSettings.get(scope);
+  return settings && Object.hasOwn(settings, 'contextWindowTokens') ? settings : row || settings;
+}
+function contextValues(s) {
+  return {
+    used: s?.totalTokensFresh !== false && Number.isSafeInteger(s?.totalTokens) && s.totalTokens >= 0 ? s.totalTokens : null,
+    limit: Number.isSafeInteger(s?.contextWindowTokens) && s.contextWindowTokens > 0 ? s.contextWindowTokens : null,
+  };
+}
+function contextSignature(s) {
+  const { used, limit } = contextValues(s);
+  return JSON.stringify([s?.modelRef || null, used, limit]);
+}
+function clearContextReading() {
+  if (contextRefresh) clearTimeout(contextRefresh.timer);
+  contextRefresh = null;
+  exactContext = null;
+}
+function scheduleContextRefresh(agent, key) {
+  if (document.hidden || !supports('modelSettings') || !state.user || !agent || !key || state.agent !== agent || state.current !== key) return;
+  const current = contextRefresh;
+  if (current?.agent === agent && current.key === key && current.epoch === modelSettingsEpoch) {
+    if (current.reading) current.followup = true;
+    return;
+  }
+  if (current) clearTimeout(current.timer);
+  const job = { agent, key, user: state.user, navigation: chatNavigationVersion, epoch: modelSettingsEpoch };
+  const isCurrent = () => contextRefresh === job && !document.hidden && state.user === job.user && state.agent === agent && state.current === key
+    && job.navigation === chatNavigationVersion && job.epoch === modelSettingsEpoch;
+  const before = contextSignature(contextReading());
+  const read = async (retry) => {
+    if (!isCurrent()) { if (contextRefresh === job) contextRefresh = null; return; }
+    job.reading = true;
+    const settings = await refreshModelSettings(agent, key);
+    job.reading = false;
+    // The final or the history notice can precede the persisted usage by a
+    // little. Recheck once, only for this view; never poll or estimate usage.
+    if (retry && isCurrent() && (job.followup || !settings || contextSignature(settings) === before)) job.timer = setTimeout(() => read(false), 1700);
+    else if (contextRefresh === job) contextRefresh = null;
+  };
+  contextRefresh = job;
+  job.timer = setTimeout(() => read(true), 380);
+}
 function updateCtx() {
-  const s = state.sessions.find(x => x.key === state.current);
-  const meter = $('ctx-meter');
-  if (!s || s.totalTokens == null) { meter.classList.add('hidden'); return; }
-  meter.classList.remove('hidden');
-  const win = s.contextWindowTokens || state.contextWindow;
-  const pct = Math.min(100, Math.round(100 * s.totalTokens / win));
-  $('ctx-fill').style.width = pct + '%';
-  $('ctx-fill').className = pct >= 90 ? 'danger' : pct >= 70 ? 'warn' : '';
-  $('ctx-text').textContent = `Ctx · ${pct}% usado`;
-  // En móvil el texto se oculta: el propio medidor lleva el aviso en el título
-  $('ctx-meter').title = `Contexto ${pct}% · ${fmtK(s.totalTokens)}/${fmtK(win)} · modelo: ${s.model || '?'}`;
-  $('ctx-meter').classList.toggle('warn', pct >= 70 && pct < 90);
-  $('ctx-meter').classList.toggle('danger', pct >= 90);
+  const meter = $('ctx-meter'), fill = $('ctx-fill'), compact = $('ctx-compact');
+  const s = contextReading();
+  const { used, limit } = contextValues(s);
+  const pct = used !== null && limit !== null ? Math.min(100, 100 * used / limit) : null;
+  const percent = pct !== null ? (pct > 0 && pct < 1 ? '<1%' : Math.floor(pct) + '%') : '';
+  const warn = pct !== null && pct >= 70 && pct < 90;
+  const danger = pct !== null && pct >= 90;
+  const text = pct !== null ? 'Contexto · ' + fmtK(used) + '/' + fmtK(limit) + ' · ' + percent
+    : limit !== null ? 'Contexto · ' + fmtK(limit) + ' máx. · uso sin dato'
+    : used !== null ? 'Contexto · ' + fmtK(used) + ' usados' : 'Contexto · sin datos';
+  meter.classList.toggle('hidden', !s);
+  meter.classList.toggle('warn', warn);
+  meter.classList.toggle('danger', danger);
+  fill.parentElement.classList.toggle('context-unmeasured', pct === null);
+  fill.style.width = (pct ?? 0) + '%';
+  fill.className = danger ? 'danger' : warn ? 'warn' : '';
+  const label = s ? text : '';
+  $('ctx-text').textContent = label;
+  const short = $('ctx-short');
+  if (short) short.textContent = s ? (pct !== null ? 'Contexto ' + percent : limit !== null ? 'Contexto ' + fmtK(limit) : 'Contexto') : '';
+  meter.title = pct !== null ? 'Último recuento: ' + used.toLocaleString('es-ES') + ' de ' + limit.toLocaleString('es-ES') + ' tokens' : label;
+  if (compact) {
+    compact.hidden = !s;
+    compact.classList.toggle('warn', warn);
+    compact.classList.toggle('danger', danger);
+    if (compact.textContent !== label) compact.textContent = label;
+    compact.title = meter.title;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2014,7 +2328,7 @@ function fmtDur(s) {
 function startRun() {
   state.sessionError = null;   // error anterior ya no aplica
   const el = $('run-status');
-  el.classList.remove('error');
+  el.classList.remove('error', 'done');
   el.querySelector('.rs-dots').style.display = '';
   RUN.agent = state.agent; RUN.key = state.current;
   RUN.startedAt = Date.now(); RUN.lastSignalAt = Date.now();
@@ -2055,7 +2369,7 @@ function endRun() {
     el.classList.remove('hidden', 'done');
     el.classList.add('error');
     el.querySelector('.rs-dots').style.display = 'none';
-    el.querySelector('.rs-text').textContent = `⚠️ ${state.sessionError.msg}`;
+    el.querySelector('.rs-text').textContent = `Aviso: ${state.sessionError.msg}`;
   } else {
     el.classList.add('hidden');
     el.classList.remove('done', 'error');
@@ -2137,7 +2451,7 @@ function renderToolBlock(entries) {
   const head = document.createElement('button');
   head.className = 'tb-head';
   head.type = 'button';
-  const icon = document.createElement('span'); icon.className = 'tb-icon'; icon.textContent = '🔧';
+  const icon = document.createElement('span'); icon.className = 'tb-icon'; icon.append(window.HubMarks?.icon('wrench') || '›');
   const sum = document.createElement('span'); sum.className = 'tb-summary'; sum.textContent = toolSummary(entries);
   const chev = document.createElement('span'); chev.className = 'tb-chev'; chev.textContent = '›';
   head.append(icon, sum, chev);
@@ -2209,7 +2523,7 @@ function historyNodes(messages) {
       fragment.appendChild(block);
     } else {
       const bubble = mkBubble(it.type);
-      renderRich(bubble.body, it.text, { plain: it.type === 'user' });
+      renderRich(bubble.body, it.text, { plain: it.type === 'user', seq: it.seq });
       if (it.asyncQuestion) {
         const question = rememberAsyncQuestion(state.agent, state.current, it.asyncQuestion);
         if (question) bubble.body.appendChild(asyncQuestionCard(question));
@@ -2244,9 +2558,12 @@ const PHASE_LABEL = {
 };
 
 function onPhaseEvent(m) {
-  if (m.agentId !== state.agent || m.sessionKey !== state.current) return;
-  if (!RUN.startedAt) return;
+  if (m.agentId !== state.agent || m.sessionKey !== state.current || isSettledRun(m)) return;
   if (RUN.runId && m.runId && m.runId !== RUN.runId) return;
+  // Native preparation is genuine work and need not wait for the queue read.
+  if (!state.running && (!m.runId || !PHASE_LABEL[m.phase])) return;
+  noteLiveRunSignal(m.agentId, m.sessionKey);
+  if (!state.running) setRunning(m.agentId, m.sessionKey, true);
   if (m.runId && !RUN.runId) RUN.runId = m.runId;
   RUN.lastSignalAt = Date.now();
   RUN.phase = m.phase;
@@ -2258,7 +2575,8 @@ function onToolEvent(m) {
   if (m.phase === 'start') window.HubModelSpeed?.pause(m);
   if (m.agentId !== state.agent || m.sessionKey !== state.current) return;
   if (RUN.runId && m.runId && m.runId !== RUN.runId) return;   // otro turno
-  if (!RUN.startedAt) return;                                   // no hay turno activo
+  if (!RUN.startedAt || isSettledRun(m)) return;
+  noteLiveRunSignal(m.agentId, m.sessionKey);
   if (m.runId && !RUN.runId) RUN.runId = m.runId;
   RUN.lastSignalAt = Date.now();
   RUN.headline = '';                                            // el titular queda viejo
@@ -2291,8 +2609,8 @@ function renderRunStatus() {
     el.classList.remove('hidden', 'done', 'error');
     el.classList.add('waiting');
     el.querySelector('.rs-dots').style.display = 'none';
-    el.querySelector('.rs-text').textContent = '❓ Esperando tu respuesta';
-    document.title = '❓ Esperando respuesta · Hub';
+    el.querySelector('.rs-text').textContent = 'Esperando tu respuesta';
+    document.title = 'Esperando respuesta · Hub';
     return;
   }
   if (el.classList.contains('waiting')) {
@@ -2303,19 +2621,20 @@ function renderRunStatus() {
   const secs = secsSince(RUN.startedAt), idle = secsSince(RUN.lastSignalAt);
   let phase;
   const observed = window.HubActivity?.status(state.agent, state.current);
-  if ((observed?.active || observed?.uncertain) && observed.label) {
+  if ((observed?.active || observed?.uncertain) && observed.label
+      && (!RUN.runId || !observed.runId || RUN.runId === observed.runId)) {
     phase = observed.label;
   } else if (RUN.tool) {
     const t = secsSince(RUN.toolAt);
     const label = toolLabel(RUN.tool);
     const extra = RUN.toolTitle ? ' — ' + RUN.toolTitle : (label === RUN.tool ? ' (' + RUN.tool + ')' : '');
-    phase = `🔧 ${label}${extra}${t >= 5 ? ' (' + t + ' s)' : ''}`;   // el contador solo si tarda
+    phase = `${label}${extra}${t >= 5 ? ' (' + t + ' s)' : ''}`;   // el contador solo si tarda
   } else if (RUN.phase && PHASE_LABEL[RUN.phase]) {
     phase = PHASE_LABEL[RUN.phase] + '…';
   } else if (RUN.headline) {
     phase = RUN.headline;
   } else if (!RUN.hadText) {
-    phase = 'Enviado · esperando un evento del agente';
+    phase = pendingSends.has(rk(state.agent, state.current)) ? 'Enviado · esperando un evento del agente' : 'Turno activo · esperando una señal del agente';
   } else if (idle < 3) {
     phase = 'Escribiendo…';
   } else if (idle < 20) {
@@ -2330,7 +2649,7 @@ function renderRunStatus() {
   el.classList.remove('hidden');
   el.querySelector('.rs-dots').style.display = '';
   el.querySelector('.rs-text').textContent = phase + ' · ' + bits.join(' · ');
-  document.title = `⏳ ${secs}s · Hub`;
+  document.title = `Tiempo: ${secs}s · Hub`;
 }
 
 // Cierre visible: cuánto tardó, unos segundos en la barra, sin ruido permanente.
@@ -2338,7 +2657,7 @@ function flashDone() {
   const el = $('run-status');
   el.classList.remove('hidden');
   el.classList.add('done');
-  el.querySelector('.rs-text').textContent = `✅ Listo en ${fmtDur(RUN.lastDur)}`;
+  el.querySelector('.rs-text').textContent = `Listo en ${fmtDur(RUN.lastDur)}`;
   document.title = BASE_TITLE;
   clearTimeout(RUN.doneTimer);
   RUN.doneTimer = setTimeout(() => { el.classList.add('hidden'); el.classList.remove('done'); }, 6000);
@@ -2348,12 +2667,14 @@ function flashDone() {
 // Messaging
 // ---------------------------------------------------------------------------
 function onDelta(m) {
+  if (isSettledRun(m)) return;
   const streamKey = rk(m.agentId, m.sessionKey) + '|' + (m.runId || 'legacy');
   if (Number.isFinite(m.seq)) {
     if (m.seq <= (streamSequences.get(streamKey) ?? -1)) return;
     streamSequences.set(streamKey, m.seq);
     if (streamSequences.size > 300) streamSequences.delete(streamSequences.keys().next().value);
   }
+  noteLiveRunSignal(m.agentId, m.sessionKey);
   setRunning(m.agentId, m.sessionKey, true);
   if (m.agentId !== state.agent || m.sessionKey !== state.current) return;
   if (m.runId && !RUN.runId) RUN.runId = m.runId;
@@ -2380,8 +2701,14 @@ function onTerminal(m) {
       return;
     }
   }
-  if (window.HubActivity && !window.HubActivity.guardTerminal(m)) return;
-  if (m.agentId === state.agent && m.sessionKey === state.current && RUN.runId && m.runId && RUN.runId !== m.runId) return;
+  const currentRunId = m.agentId === state.agent && m.sessionKey === state.current ? RUN.runId : null;
+  if (isSettledRun(m) || (currentRunId && m.runId && currentRunId !== m.runId)
+      || (window.HubActivity && !window.HubActivity.guardTerminal(m, currentRunId))) return;
+  noteLiveRunSignal(m.agentId, m.sessionKey);
+  if (m.runId) {
+    settledRunIds.add(settledRunKey(m));
+    if (settledRunIds.size > 300) settledRunIds.delete(settledRunIds.values().next().value);
+  }
   window.HubVoice?.terminal(m);
   window.HubUsage?.terminal(m);
   window.HubModelSpeed?.terminal(m);
@@ -2409,7 +2736,8 @@ function onTerminal(m) {
           }
         }
         state.streamBubble = null; state.streamText = ''; clearLiveTools();
-        addMsg('system', '⚠️ ' + errMsg);
+        addMsg('system', 'Aviso: ' + errMsg);
+        scheduleContextRefresh(m.agentId, m.sessionKey);
       }
       loadSessions();
     }
@@ -2419,66 +2747,147 @@ function onTerminal(m) {
   state.sessionError = null;  // final/aborted: no es error
   setRunning(m.agentId, m.sessionKey, false);
   if (!isCurrent()) { loadSessions(); return; }
-  // Native idle may have settled this visible bubble before the final frame.
-  const wasStreaming = !!state.streamBubble || !!(m.runId && [...$('messages').querySelectorAll('.msg.assistant')].some(node => node.dataset.runId === m.runId));
-  const bubble = state.streamBubble;
-  // flush: si habia un re-render throttled pendiente, pintamos el texto completo ya
-  if (bubble) {
-    clearTimeout(state.streamRenderTimer); state.streamRenderTimer = null;
-    if (!selectionInStreamBubble()) renderRich(bubble.body, state.streamText);
-  }
-  state.streamBubble = null; state.streamText = ''; clearLiveTools();
-  if (bubble) bubble.el.classList.remove('streaming', 'thinking');
-  if (m.type === 'aborted') {
-    addMsg('system', '⏹ Respuesta detenida');
-  } else if (m.type === 'final' && m.text && !wasStreaming) {
-    addRichMsg('assistant', m.text);
-  }
+  // The terminal carries authoritative text even when the last delta was lost.
+  // A native idle observation can already have detached this run's bubble.
+  const box = $('messages');
+  const previous = m.runId && [...box.querySelectorAll('.msg.assistant')].find(node => node.dataset.runId === m.runId);
+  const alreadyStored = m.messageId && historyPages.get(rkey)?.messages.some(message => message.id === m.messageId && message.role === 'assistant' && message.text);
+  if (m.type === 'final' && m.text && !alreadyStored) {
+    const bubble = state.streamBubble || (previous && { el: previous, body: previous.firstElementChild }) || mkBubble('assistant');
+    const known = new Set((historyPages.get(rkey)?.liveTail || []).filter(message => message.role === 'assistant' && message.text?.trim() === m.text.trim()).map(historyMessageIdentity));
+    deliveredFinals.set(bubble.el, { ...bubble, id: m.messageId, text: m.text, known });
+    if (!bubble.el.isConnected) box.appendChild(bubble.el);
+    if (state.streamBubble) state.streamText = m.text;
+    else if (!historyInteractionBusy()) renderRich(bubble.body, m.text);
+    if (m.runId) bubble.el.dataset.runId = m.runId;
+    scrollBottom();
+  } else if (alreadyStored && state.streamBubble && !historyInteractionBusy()) state.streamBubble.el.remove();
+  detachStreamBubble(m.runId);
+  if (m.type === 'aborted') addMsg('system', 'Respuesta detenida');
   if (m.type === 'final') flashDone();
-  // refresh history-backed truth after a beat (captures files/MEDIA saved by tools)
-  setTimeout(() => { if (isCurrent() && !state.runningByKey[rkey]) reloadFinalMessages(m.sessionKey); }, 800);
+  reloadFinalMessages(m.sessionKey, { retryUnchanged: !m.text });
   loadSessions();
 }
 
-async function reloadFinalMessages(key) {
-  const agentId = state.agent;
-  const page = historyPages.get(rk(agentId, key));
-  // An exact search context is not the recent tail. Replacing it with a final
-  // refresh would throw the reader away from the message they opened.
-  if (page?.focused) { updateLatestButton(); return; }
-  const navigationVersion = chatNavigationVersion;
-  const historyVersion = ++historyReadSequence;
-  historyReadVersions.set(rk(agentId, key), historyVersion);
-  const questionEpoch = asyncQuestionEpochs.get(rk(agentId, key));
-  const r = await fetchHistoryPage(agentId, key, hasKnownPendingAsyncQuestions(agentId, key) ? { includeQuestions: 1 } : {});
-  if (navigationVersion !== chatNavigationVersion || state.agent !== agentId || state.current !== key || historyReadVersions.get(rk(agentId, key)) !== historyVersion) return;
-  if (asyncQuestionEpochs.get(rk(agentId, key)) !== questionEpoch) return reloadFinalMessages(key);
-  const wasLoading = state.historyLoading;
-  state.historyLoading = false; updateComposerState();
-  if (!r || !Array.isArray(r.messages)) { if (wasLoading) showHistoryFailure(r?.error); return; }
-  syncAsyncHistory(agentId, key, r);
-  if (state.runningByKey[rk(agentId, key)]) return;
-  // No rehacer el DOM si el usuario esta seleccionando texto o tiene el menu
-  // abierto: destruiria la seleccion a media faena.
-  if (document.body.classList.contains('sel-mode') || MENU.el) return;
-  const box = $('messages');
-  // A late final/history update must not replace a form under the user's
-  // cursor. Fetch fresh truth once they leave it or its submission settles.
-  if (editingAsyncQuestion()) {
-    deferredFinalHistory = { agentId, key, navigationVersion };
-    return;
+function detachStreamBubble(runId) {
+  const bubble = state.streamBubble;
+  clearTimeout(state.streamRenderTimer); state.streamRenderTimer = null;
+  if (bubble) {
+    if (runId) bubble.el.dataset.runId = runId;
+    if (!state.streamText.trim() && !selectionInStreamBubble()) bubble.el.remove();
+    else if (!selectionInStreamBubble() && !editingAsyncQuestion() && !MENU.el) renderRich(bubble.body, state.streamText);
+    bubble.el.classList.remove('streaming', 'thinking');
   }
-  const wasPinned = state.pinned;
-  const scrollTop = box.scrollTop;
+  state.streamBubble = null; state.streamText = ''; clearLiveTools();
+}
+
+function acceptNativeIdle(agent, key) {
+  const wasRunning = state.agent === agent && state.current === key && state.running;
+  const runId = wasRunning ? RUN.runId : null;
+  setRunning(agent, key, false);
+  if (wasRunning) {
+    detachStreamBubble(runId);
+    reloadFinalMessages(key, { retryUnchanged: true });
+  } else flushDeferredFinalHistory();
+}
+
+function restoreDeliveredFinals(box, messages, transcriptChanged = false) {
+  for (const [el, final] of deliveredFinals) {
+    const persisted = messages.some(message => message.role === 'assistant' && (final.id && message.id === final.id && message.text
+        || message.text?.trim() === final.text.trim() && !final.known.has(historyMessageIdentity(message))));
+    if (transcriptChanged || persisted) {
+      el.remove(); deliveredFinals.delete(el);
+    } else {
+      renderRich(final.body, final.text);
+      box.appendChild(el);
+    }
+  }
+}
+
+// One read at a time for the open conversation, not a second polling loop.
+// A newer hint cancels the effect of an older read, not the current draft or DOM.
+const LIVE_HISTORY_DELAY = 280;
+const LIVE_HISTORY_RETRY = [850, 2000, 5000];
+function liveHistoryCurrent(job) {
+  return liveHistory === job && state.user === job.user && state.agent === job.agent && state.current === job.key
+    && chatNavigationVersion === job.navigation && !historyPages.get(rk(job.agent, job.key))?.focused;
+}
+function reloadFinalMessages(key, { verifyRun = false, retryUnchanged = false } = {}) {
+  const agent = state.agent, user = state.user;
+  if (!user || !agent || !key || state.current !== key) return;
+  if (!state.running && !hasPendingRunIntent(agent, key)) scheduleContextRefresh(agent, key);
+  if (historyPages.get(rk(agent, key))?.focused) return;
+  if (!liveHistory || !liveHistoryCurrent(liveHistory)) {
+    if (liveHistory) clearTimeout(liveHistory.timer);
+    liveHistory = { agent, key, user, navigation: chatNavigationVersion, version: 0, attempt: 0 };
+  }
+  const job = liveHistory;
+  job.version++;
+  job.dirty = true;
+  job.attempt = 0;
+  job.verifyRun ||= verifyRun;
+  job.retryUnchanged ||= retryUnchanged;
+  armLiveHistory(job);
+}
+function historyInteractionBusy() {
+  const selection = document.getSelection(), box = $('messages');
+  return !!MENU.el || document.body.classList.contains('sel-mode') || editingAsyncQuestion()
+    || !!(!selection?.isCollapsed && selection?.rangeCount && selection.getRangeAt(0).intersectsNode(box));
+}
+function armLiveHistory(job, delay = LIVE_HISTORY_DELAY) {
+  if (!job || !liveHistoryCurrent(job) || !job.dirty || job.timer || job.reading || document.hidden) return;
+  if (state.historyLoading || historyInteractionBusy()) return;
+  job.timer = setTimeout(async () => {
+    job.timer = null;
+    if (!liveHistoryCurrent(job) || document.hidden || state.historyLoading || historyInteractionBusy()) return;
+    if (state.running || hasPendingRunIntent(job.agent, job.key)) {
+      if (job.verifyRun) { job.verifyRun = false; verifyOpenRun(job.agent, job.key, false, true); }
+      return; // Normal terminal, queue observation or the existing idle probe will drain it.
+    }
+    job.verifyRun = false;
+    const version = job.version;
+    job.reading = true;
+    let retry = false;
+    try {
+      retry = !await readLiveHistory(job, version);
+    } finally {
+      job.reading = false;
+      if (!liveHistoryCurrent(job)) return;
+      if (job.version !== version) armLiveHistory(job);
+      else if (retry && job.attempt < LIVE_HISTORY_RETRY.length) armLiveHistory(job, LIVE_HISTORY_RETRY[job.attempt++]);
+      else { job.dirty = false; job.retryUnchanged = false; }
+    }
+  }, delay);
+}
+async function readLiveHistory(job, version) {
+  const { agent, key } = job, scope = rk(agent, key);
+  const requestedAt = performance.now(), questionEpoch = asyncQuestionEpochs.get(scope);
+  const historyVersion = ++historyReadSequence;
+  historyReadVersions.set(scope, historyVersion);
+  const result = await fetchHistoryPage(agent, key, hasKnownPendingAsyncQuestions(agent, key) ? { includeQuestions: 1 } : {});
+  if (!liveHistoryCurrent(job)) return true;
+  if (job.version !== version || historyReadVersions.get(scope) !== historyVersion || asyncQuestionEpochs.get(scope) !== questionEpoch
+      || !runReadStillCurrent(scope, requestedAt) || state.running || hasPendingRunIntent(agent, key) || document.hidden || historyInteractionBusy()) return false;
+  if (!Array.isArray(result?.messages)) return false;
+  const page = historyPages.get(scope), box = $('messages');
+  const transcriptChanged = !!(page?.sessionId && result.sessionId && page.sessionId !== result.sessionId) || result.windowReset === true;
+  const changed = !page?.liveTail || transcriptChanged || JSON.stringify(page.liveTail) !== JSON.stringify(result.messages)
+    || page.totalMessages !== (result.totalMessages ?? null);
+  if (!changed) return !deliveredFinals.size && (!job.retryUnchanged || job.attempt > 0);
+  const wasPinned = state.pinned, scrollTop = box.scrollTop;
   const expanded = new Map([...box.querySelectorAll('.tool-block')].map((block, index) => [block.dataset.historyKey || String(index), block.classList.contains('open')]));
-  if (page) rememberHistoryPage(page, r, false);
-  renderHistorySequence(box, page?.messages || r.messages);
+  if (page) rememberHistoryPage(page, result, false);
+  syncAsyncHistory(agent, key, result);
+  renderHistorySequence(box, page?.messages || result.messages);
+  restoreDeliveredFinals(box, result.messages, transcriptChanged);
+  for (const job of pendingSends.values()) if (job.agentId === agent && job.key === key && !job.bubble.el.isConnected) box.appendChild(job.bubble.el);
   [...box.querySelectorAll('.tool-block')].forEach((block, index) => block.classList.toggle('open', !!expanded.get(block.dataset.historyKey || String(index))));
   if (page) renderHistoryPager(page);
   if (wasPinned) scrollBottom(true);
   else { box.scrollTop = scrollTop; state.pinned = false; }
   updateLatestButton();
-  window.HubVoice?.history(voiceContext(), page?.messages || r.messages);
+  window.HubVoice?.history(voiceContext(), page?.messages || result.messages);
+  return !deliveredFinals.size;
 }
 
 function editingAsyncQuestion() {
@@ -2486,15 +2895,9 @@ function editingAsyncQuestion() {
     || !!$('messages').querySelector('.async-question[aria-busy="true"]');
 }
 
-function flushDeferredFinalHistory() {
-  const refresh = deferredFinalHistory;
-  if (!refresh || editingAsyncQuestion()) return;
-  deferredFinalHistory = null;
-  if (refresh.agentId === state.agent && refresh.key === state.current && refresh.navigationVersion === chatNavigationVersion
-      && !state.runningByKey[rk(refresh.agentId, refresh.key)]) reloadFinalMessages(refresh.key);
-}
-
+function flushDeferredFinalHistory() { armLiveHistory(liveHistory); }
 $('messages').addEventListener('focusout', () => setTimeout(flushDeferredFinalHistory, 0));
+document.addEventListener('selectionchange', flushDeferredFinalHistory);
 
 function setRunning(agentId, key, on) {
   const k = rk(agentId, key);
@@ -2507,48 +2910,50 @@ function setRunning(agentId, key, on) {
     // corrige el contador después con agent_activity.
     if ((state.agentBusy[agentId] || 0) < 1) { state.agentBusy[agentId] = 1; renderAgents(); }
   }
-  else { delete state.runSinceByKey[k]; delete state.lastEventByKey[k]; }
-  if (agentId === state.agent && key === state.current && (changed || state.running !== on)) setRunningUI(on);
-  if (changed) renderSessions();
+  else delete state.runSinceByKey[k];
+  const viewChanged = agentId === state.agent && key === state.current && state.running !== on;
+  if (viewChanged) setRunningUI(on);
+  if (changed || viewChanged) renderSessions();
 }
 
 // ---------------------------------------------------------------------------
-// Anti-"se queda pillado": manda el gateway (hasActiveRun), no nuestra memoria.
-// Si el gateway dice que la sesion NO tiene turno activo y aqui seguimos
-// pintando "trabajando" sin senales recientes, la barra esta stale (tipico al
-// entrar/salir de la app en el movil). Se apaga sola, sin F5.
-// ---------------------------------------------------------------------------
+// A stale list may update the sidebar, but can't start or finish the open chat.
 const STALE_MS = 25000;
-async function reconcileRuns() {
-  const now = Date.now();
-  for (const s of state.sessions || []) {
-    const k = rk(state.agent, s.key);
-    if (!state.runningByKey[k] || s.hasActiveRun) continue;      // corre de verdad
-    // El gateway AFIRMA que no hay turno: mandamos nosotros, no el sello local.
-    // NO usar lastEventByKey aquí: eventos no-laborales (sessions/agent/…) lo
-    // refrescaban sin parar y dejaban la barra encendida de por vida.
-    if (now - (state.runSinceByKey[k] || 0) < STALE_MS) continue;   // turno recien lanzado
-    setRunning(state.agent, s.key, false);
+function reconcileRuns() {
+  const agent = state.agent, key = state.current, now = Date.now();
+  for (const row of state.sessions) {
+    const scope = rk(agent, row.key);
+    if (row.key === key || !state.runningByKey[scope] || row.hasActiveRun || hasPendingRunIntent(agent, row.key)) continue;
+    if (now - (state.runSinceByKey[scope] || 0) >= STALE_MS) setRunning(agent, row.key, false);
   }
-  // La sesión ABIERTA se contrasta siempre con el gateway. La lista puede
-  // conservar un hasActiveRun obsoleto y la fila/barra quedarían "trabajando"
-  // para siempre aunque el turno ya haya cerrado.
-  const currentRow = state.current ? state.sessions.find(s => s.key === state.current) : null;
-  const ck = state.current ? rk(state.agent, state.current) : null;
-  if (ck && (state.runningByKey[ck] || currentRow?.hasActiveRun)) {
-    if (now - (state.runSinceByKey[ck] || 0) >= STALE_MS) {
-      try {
-        const r = await hubFetch(`/api/run-status?agent=${encodeURIComponent(state.agent)}&key=${encodeURIComponent(state.current)}`)
-          .then(r => r.json()).catch(() => null);
-        // Solo apagamos si el gateway AFIRMA que no hay turno (null = desconocido).
-        if (r && r.hasActiveRun === false) {
-          if (currentRow) currentRow.hasActiveRun = false;
-          setRunning(state.agent, state.current, false);
-          renderSessions();
-        }
-      } catch { /* red fallando: no tocamos el estado, ya lo hará el siguiente ciclo */ }
-    }
-  }
+  if (key && state.running && now - (state.runSinceByKey[rk(agent, key)] || 0) >= STALE_MS) verifyOpenRun(agent, key);
+}
+
+// Fallback for missing queue telemetry or a missed terminal, including a chat
+// outside the current list. Check the original scope even after a slow read.
+function verifyOpenRun(agent, key, allowStart = false, fromHistoryHint = false) {
+  const navigation = chatNavigationVersion, scope = rk(agent, key);
+  if (openRunProbe?.navigation === navigation) return;
+  const probe = { navigation, requestedAt: performance.now() };
+  openRunProbe = probe;
+  void (async () => {
+    try {
+      const response = await hubFetch('/api/run-status?' + new URLSearchParams({ agent, key }), { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+      if (!response.ok) return;
+      const result = await response.json();
+      if (state.agent !== agent || state.current !== key || chatNavigationVersion !== navigation
+          || !runReadStillCurrent(scope, probe.requestedAt)) return;
+      if (allowStart && result.hasActiveRun === true) setRunning(agent, key, true);
+      else if (result.hasActiveRun === false && !hasPendingRunIntent(agent, key)
+          && !(fromHistoryHint && Date.now() - (window.HubQueue?.latestAdmission(agent, key)?.at ?? -Infinity) < 2500)
+          && (!state.running || fromHistoryHint || Date.now() - (state.runSinceByKey[scope] || RUN.startedAt) >= STALE_MS)) {
+        const row = state.sessions.find(item => item.key === key);
+        if (row) row.hasActiveRun = false;
+        acceptNativeIdle(agent, key);
+      }
+    } catch { /* An unavailable reading neither starts nor completes a run. */ }
+    finally { if (openRunProbe === probe) openRunProbe = null; }
+  })();
 }
 
 // Red de seguridad: con la app visible y algo marcado como activo, re-leer el
@@ -2570,11 +2975,12 @@ setInterval(() => {
 setInterval(() => {
   if (document.hidden || !state.current) return;
   const ck = rk(state.agent, state.current);
-  if (state.runningByKey[ck]) reconcileRuns();
+  if (state.running || state.runningByKey[ck]) reconcileRuns();
 }, 20000);
 
 function setRunningUI(on) {
   state.running = on;
+  window.HubActivity?.renderActivityHeader?.();
   $('btn-stop').classList.toggle('hidden', !on && !window.HubQueue?.hasPending(state.agent, state.current));
   updateComposerState();
   $('gw-status').classList.toggle('busy', !!on);
@@ -2612,7 +3018,7 @@ function startStreamBubble() {
   tb.className = 'tool-block live open';
   const head = document.createElement('div');
   head.className = 'tb-head';
-  head.innerHTML = '<span class="tb-icon">🔧</span><span class="tb-summary">Trabajando…</span>';
+  head.innerHTML = '<span class="tb-icon" aria-hidden="true">›</span><span class="tb-summary">Trabajando…</span>';
   const body = document.createElement('div');
   body.className = 'tb-body';
   tb.append(head, body);
@@ -2839,7 +3245,8 @@ function send() {
   try { state.ws.send(JSON.stringify({ type: 'send', agentId: state.agent, sessionKey: state.current, text, attachments: atts, clientMessageId: id, requestId: job.requestId,
     ...(draft.voiceNote ? { voiceNoteId: draft.voiceNote.id } : {}) })); }
   catch { recoverSend(job, 'No se pudo conectar con el servidor.'); return; }
-  setRunning(state.agent, state.current, true);
+  noteLiveRunSignal(job.agentId, job.key);
+  setRunning(job.agentId, job.key, true);
   state.pinned = true;   // el usuario acaba de enviar: quiere ver la respuesta
   scrollBottom(true);
   updateComposerState();
@@ -2904,6 +3311,23 @@ $('btn-stop').addEventListener('click', () => {
 // ---------------------------------------------------------------------------
 // Attachments
 // ---------------------------------------------------------------------------
+(() => {
+  const composer = $('composer'), toggle = $('btn-tools'), tools = $('composer-tools');
+  if (!composer || !toggle || !tools) return;
+  const close = () => { composer.classList.remove('tools-open'); toggle.setAttribute('aria-expanded', 'false'); };
+  toggle.addEventListener('click', event => {
+    event.stopPropagation();
+    const open = composer.classList.toggle('tools-open');
+    toggle.setAttribute('aria-expanded', String(open));
+  });
+  tools.addEventListener('click', event => { if (event.target.closest('button')) close(); });
+  document.addEventListener('click', event => {
+    if (!composer.classList.contains('tools-open')) return;
+    if (event.target.closest('#btn-tools') || event.target.closest('#composer-tools')) return;
+    close();
+  });
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') close(); });
+})();
 $('btn-attach').addEventListener('click', () => $('file-input').click());
 $('file-input').addEventListener('change', (e) => { uploadFiles(e.target.files); e.target.value = ''; });
 
@@ -2971,7 +3395,7 @@ document.addEventListener('paste', (e) => {
   if ($('app').classList.contains('hidden')) return; // pantalla de login
   e.preventDefault();                              // si no, se cuela el HTML/base64
   if (!state.agent || !state.current) { toast('Elige una sesión para adjuntar'); return; }
-  uploadFiles(files).then(uploaded => { if (uploaded) toast(files.length === 1 ? '📎 Adjunto pegado' : '📎 ' + files.length + ' adjuntos pegados'); });
+  uploadFiles(files).then(uploaded => { if (uploaded) toast(files.length === 1 ? 'Adjunto pegado' : files.length + ' adjuntos pegados'); });
 });
 
 async function uploadFiles(files) {
@@ -3079,8 +3503,9 @@ function renderRich(container, text, opts = {}) {
   for (const line of lines) {
     if (/^\s*```/.test(line)) { fenced = !fenced; kept.push(line); continue; }
     if (opts.plain || fenced || !supports('files')) { kept.push(line); continue; }
-    const m = line.match(/^\s*MEDIA:\s*(\S+)\s*$/);
-    if (m) { attachments.push(m[1]); continue; }
+    const m = line.match(/^ {0,3}MEDIA:\s*(?:"([^"]+)"|([^\s"]+))\s*$/);
+    if (m) { attachments.push(m[1] || m[2]); continue; }
+    if (/^\s*MEDIA:/.test(line)) { kept.push(line); continue; }
     // Paths inside code remain byte-for-byte source, not file cards.
     kept.push(line.split(/(`[^`\n]+`)/g).map((part, index) => index % 2 ? part : part.replace(FILE_PATH_RE, p => {
       if (FILE_WHITELIST_CHECK(p)) { attachments.push(p); return p.split('/').pop(); }
@@ -3095,7 +3520,14 @@ function renderRich(container, text, opts = {}) {
 
   // 3) attachments
   for (const p of new Set(attachments)) {
-    if (IMG_EXT.test(p)) {
+    // Outbound staging is outside both the mounted workspace and the bounded
+    // session reader. Route it only through the session's managed artifacts.
+    if (/(?:^|\/)\.openclaw(?:-[\w-]+)?\/media\/outbound\//.test(p) ||
+        (!FILE_WHITELIST_CHECK(p) && curAgent()?.fileTransport === 'gateway')) {
+      const name = p.split('/').pop() || 'Archivo';
+      const sessionId = historyPages.get(rk(state.agent, state.current))?.sessionId;
+      container.append(window.HubActivity?.chatAttachment?.(name, { agent: state.agent, key: state.current, sessionId, seq: opts.seq }) || name);
+    } else if (IMG_EXT.test(p)) {
       const img = document.createElement('img');
       img.className = 'chat-img';
       img.src = fileUrl(p);
@@ -3377,6 +3809,13 @@ function mkBubble(role) {
   el.className = 'msg ' + role;
   const body = document.createElement('div');
   el.appendChild(body);
+  // Preserve the first child as the canonical message for copy, speech, and streaming.
+  const a=curAgent();
+  if(role==='assistant' && window.HubCapabilities?.workInbox && window.HubMarks && a){
+    const by=document.createElement('span');by.className='h-by';
+    by.style.setProperty('--ink',HubMarks.color(a));by.append(HubMarks.mark(a.id),a.name);
+    el.append(by);
+  }
   return { el, body };
 }
 
@@ -3894,7 +4333,7 @@ function renderQuestionAttention() {
   if(work)label.textContent=items.length>99?'99+':items.length?String(items.length):'';
   else label.innerHTML = String(items.length) + '<span class="pending-questions-word"> ' + (items.length === 1 ? 'pendiente' : 'pendientes') + '</span>';
   const pendingLabel = items.length === 1 ? '1 pregunta o permiso pendiente.' : items.length + ' preguntas o permisos pendientes.';
-  button.setAttribute('aria-label', work?'Work · Mi trabajo':pendingLabel + (items.length === 1 ? ' Abrir la solicitud.' : ' Ver pendientes.'));
+  button.setAttribute('aria-label', work?'Mi trabajo':pendingLabel + (items.length === 1 ? ' Abrir la solicitud.' : ' Ver pendientes.'));
   if(work){button.setAttribute('aria-haspopup','dialog');button.setAttribute('aria-controls','work-inbox');}
   else{button.removeAttribute('aria-haspopup');button.removeAttribute('aria-controls');}
   if(work&&items.length)button.setAttribute('aria-description',pendingLabel);else button.removeAttribute('aria-description');
@@ -3986,7 +4425,7 @@ async function readWorkSelection(item, signal) {
   return {listing,file};
 }
 function workPreviewKind(file) {
-  return window.HubActivity?.mediaFormat(file)||/[.](pdf|xlsx|docx)$/iu.exec(file?.fileName||file?.title||'')?.[1].toLowerCase()||null;
+  return window.HubActivity?.attachmentFormat(file)||/[.](pdf|xlsx|docx)$/iu.exec(file?.fileName||file?.title||'')?.[1].toLowerCase()||null;
 }
 async function readWorkPreview(item, signal) {
   const owner=state.user, navigation=chatNavigationVersion;
@@ -4008,15 +4447,23 @@ async function openWorkItem(item, signal) {
   if(!valid()||state.agent!==item.agent||state.current!==item.key)throw new DOMException('Navigation changed','AbortError');
   if(historyPages.get(rk(item.agent,item.key))?.sessionId!==item.sessionId)throw Error('La conversación ha cambiado. Actualiza la bandeja.');
   closeNav();
+  if(item.delegate)return ()=>{
+    const input=$('input');
+    if(owner!==state.user||item.agent!==state.agent||item.key!==state.current)return;
+    if(input.value || state.attachments?.length){toast('Se ha conservado tu borrador. No se ha enviado nada.');return;}
+    input.value='Revisa el recordatorio «'+item.title+'» y encárgate de lo que puedas dentro de tus permisos. Dime si necesitas que decida algo.';
+    input.dispatchEvent(new Event('input',{bubbles:true}));input.focus({preventScroll:true});
+  };
   if(item.file)return ()=>{if(owner===state.user&&state.agent===item.agent&&state.current===item.key&&historyPages.get(rk(item.agent,item.key))?.sessionId===item.sessionId)window.HubActivity?.revealArtifact(item.file.id,item.sessionId,listing);};
   return ()=>{const title=$('chat-title');title.tabIndex=-1;title.focus({preventScroll:true});};
 }
 let workInboxAssets=null;
-async function enableWorkInbox(owner){
+let agendaAssets=null;
+async function enableWorkInbox(owner,agendaEnabled=false){
   if(window.HubCapabilities?.workInbox!==true)return;
   if(!workInboxAssets){
-    const sheet=document.createElement('link');sheet.rel='stylesheet';sheet.href='/work-inbox.css?v=7';
-    const script=document.createElement('script');script.src='/work-inbox.js?v=7';
+    const sheet=document.createElement('link');sheet.rel='stylesheet';sheet.href='/work-inbox.css?v=9';
+    const script=document.createElement('script');script.src='/work-inbox.js?v=12';
     const load=element=>new Promise((resolve,reject)=>{element.onload=resolve;element.onerror=reject;document.head.append(element);});
     workInboxAssets=Promise.all([load(sheet),load(script)]).catch(()=>{sheet.remove();script.remove();workInboxAssets=null;return false;});
   }
@@ -4025,6 +4472,20 @@ async function enableWorkInbox(owner){
     readPreview:readWorkPreview,renderPreview:(target,parts,signal)=>window.HubActivity.renderWorkArtifact(target,parts,signal),
     previewKind:workPreviewKind,pendingKey:pendingItemKey,toast});
   window.HubWorkInbox?.setAccount(owner);renderQuestionAttention();
+  if(agendaEnabled){
+    agendaAssets??=Promise.all(['agenda-view.css','agenda.css','agenda-view.js','agenda.js'].map(file=>new Promise((resolve,reject)=>{
+      const css=file.endsWith('.css'),el=document.createElement(css?'link':'script');
+      if(css)el.rel='stylesheet';el[css?'href':'src']='/'+file+'?v=4';el.onload=resolve;el.onerror=reject;document.head.append(el);
+    }))).then(()=>true).catch(()=>{agendaAssets=null;return false;});
+    const ready=await agendaAssets;
+    if(owner!==state.user||$('app').classList.contains('hidden'))return;
+    if(!ready){toast('No se pudo cargar Recordatorios. Recarga el HUB.');return;}
+    window.HubWorkInbox?.startAgenda(owner,(mode,signal)=>agendaDevice(mode,owner,signal));
+    const bell=$('btn-push-settings');
+    if(bell){
+      bell.classList.remove('hidden');bell.title='Ajustes de avisos y recordatorios';bell.setAttribute('aria-label',bell.title);
+    }
+  }
 }
 $('question-inbox-close')?.addEventListener('click', () => $('question-inbox').close());
 $('question-inbox')?.addEventListener('click', event => {
@@ -4039,7 +4500,7 @@ function approvalCard(a) {
   const head = document.createElement('div');
   head.className = 'prompt-head';
   head.innerHTML = `<span class="who">🔐 ${esc(AGENT_NAME(a.agentId))} pide permiso para ${esc(a.kind === 'exec' ? 'ejecutar un comando' : 'una acción')}</span>`
-    + (a.expiresAtMs ? `<span class="clock" data-exp="${a.expiresAtMs}">⏳ ${fmtCountdown(a.expiresAtMs)}</span>` : '');
+    + (a.expiresAtMs ? `<span class="clock" data-exp="${a.expiresAtMs}">Tiempo: ${fmtCountdown(a.expiresAtMs)}</span>` : '');
   const aSrc = sessionSrcChip(a);
   if (aSrc) head.insertBefore(aSrc, head.querySelector('.clock'));
   el.appendChild(head);
@@ -4068,7 +4529,7 @@ function approvalCard(a) {
         body: JSON.stringify({ agent: a.agentId, id: a.id, kind: a.kind || 'exec', decision }),
       }).then(r => r.json()).catch(() => ({ error: 'sin conexión' }));
       if (r.error) { toast('No se pudo responder: ' + r.error); actions.querySelectorAll('button').forEach(x => x.disabled = false); return; }
-      toast(decision === 'deny' ? '🚫 Denegado' : '✅ Permitido');
+      toast(decision === 'deny' ? 'Denegado' : 'Permitido');
       delete state.approvals[a.id];
       renderPrompts();
     });
@@ -4100,7 +4561,7 @@ function approvalCard(a) {
 setInterval(() => {
   for (const el of document.querySelectorAll('.prompt .clock')) {
     const exp = Number(el.dataset.exp || 0);
-    if (exp) el.textContent = '⏳ ' + fmtCountdown(exp);
+    if (exp) el.textContent = 'Tiempo: ' + fmtCountdown(exp);
   }
 }, 1000);
 
@@ -4125,6 +4586,7 @@ function closeMsgMenu() {
   MENU.el = null;
   $('msg-menu').classList.add('hidden');
   $('scrim-menu').classList.add('hidden');
+  flushDeferredFinalHistory();
 }
 
 // Texto plano de una burbuja: el cuerpo, sin hora ni adornos de streaming.
@@ -4238,6 +4700,7 @@ function exitSelectMode() {
   document.querySelectorAll('.msg.selecting').forEach(x => x.classList.remove('selecting'));
   $('sel-bar').classList.add('hidden');
   try { window.getSelection().removeAllRanges(); } catch {}
+  flushDeferredFinalHistory();
 }
 
 // El fondo que cierra el menú aparece justo bajo el dedo: sin esta guarda, el
@@ -4388,7 +4851,7 @@ function setWorkHeader(enabled) {
 }
 function syncDocumentHeaderLabel() {
   const internal=$('chat-header').hasAttribute('data-work-header');
-  const name=internal?'Doc':'Documentos', entry=$('hub-documents-entry'), trigger=$('hub-documents-trigger');
+  const name=internal?'Documentos del chat':'Documentos', entry=$('hub-documents-entry'), trigger=$('hub-documents-trigger');
   const slot=$('hub-chat-doc-slot'), more=$('hub-chat-more');
   if(internal&&entry.parentNode!==slot)slot.append(entry);
   else if(!internal&&entry.parentNode===slot)more.before(entry);
@@ -4406,19 +4869,28 @@ function closeChatActions(restore=false) {
   menu.hidden=true;more.setAttribute('aria-expanded','false');
   if(restore&&!more.hidden)more.focus({preventScroll:true});
 }
+function syncModelEntry() {
+  const entry = $('hub-chat-model'), overview = $('session-overview'), controls = $('model-controls');
+  if (!entry) return;
+  const compact = $('app').classList.contains('viewport-compact');
+  const hasControls = !!state.current && !controls.classList.contains('hidden');
+  entry.setAttribute('aria-controls', compact || !hasControls ? overview.id : controls.id);
+  if (compact || hasControls) entry.setAttribute('aria-expanded', String(compact ? overview.classList.contains('expanded') : controls.classList.contains('expanded')));
+  else entry.removeAttribute('aria-expanded');
+}
 function syncChatActions() {
   const more=$('hub-chat-more'), model=$('hub-chat-model'), badge=$('hub-chat-work-count'), nav=$('btn-menu');
   const enabled=$('chat-header').hasAttribute('data-work-header');
   const settings=$('session-overview');
-  const hasModel=enabled&&Boolean(settings.querySelector('.model-summary:not(.hidden),.ctx-meter:not(.hidden),.usage-open:not([hidden]),.model-speed-open:not([hidden])'));
+  const hasModel=enabled&&Boolean(settings.querySelector('.model-summary:not(.hidden),.ctx-meter:not(.hidden),.usage-open:not([hidden]),.usage-credit-only:not([hidden]),.usage-api:not([hidden]),.model-speed-open:not([hidden])'));
+  syncModelEntry();
   const review=enabled&&$('hub-chat-skill-slot').querySelector('#btn-skill-review');
   const count=review?Number(review.dataset.count):0;
   const pending=Number.isSafeInteger(count)&&count>0;
   const warning=hasModel&&$('app').classList.contains('viewport-compact')&&Boolean(settings.querySelector('.ctx-meter.warn,.ctx-meter.danger,.model-summary.error'));
-  model.hidden=!hasModel;
-  model.toggleAttribute('data-warning',warning);
+  if(model){model.hidden=!hasModel;model.toggleAttribute('data-warning',warning);}
   nav.toggleAttribute('data-model-warning',warning);
-  for(const button of [model,nav]){
+  for(const button of [model,nav].filter(Boolean)){
     if(warning)button.setAttribute('aria-description','Hay un aviso de modelo o contexto');
     else button.removeAttribute('aria-description');
   }
@@ -4464,19 +4936,23 @@ $('hub-chat-doc-slot').addEventListener('click',event=>{
   const setOverview = open => {
     overview.classList.toggle('expanded', open);
     overviewToggle.setAttribute('aria-expanded', String(open));
-    $('hub-chat-model').setAttribute('aria-expanded',String(open));
+    syncModelEntry();
   };
   overviewToggle.addEventListener('click', () => { setOverview(!overview.classList.contains('expanded')); schedule(); });
-  $('hub-chat-model').addEventListener('click',()=>{
+  $('hub-chat-model')?.addEventListener('click',()=>{
+    const controls=$('model-controls');
+    if (!isMobile() && !app.classList.contains('viewport-compact') && !controls.classList.contains('hidden') && controls.classList.contains('expanded')) {
+      setModelExpanded(false); schedule(); return;
+    }
     const scope=rk(state.agent,state.current);
     const unwind=isMobile()&&document.body.classList.contains('nav-open')&&history.state?.hubNav;
     const reveal=()=>{
       if(scope!==rk(state.agent,state.current)||app.classList.contains('hidden')||document.body.classList.contains('nav-open'))return;
       const controls=$('model-controls');
       setOverview(true);
-      if(!controls.classList.contains('hidden')){controls.classList.add('expanded');renderModelSummary();}
+      if (!controls.classList.contains('hidden')) setModelExpanded(true);
       const target=[...overview.querySelectorAll('#model-summary,select,#btn-usage,#btn-model-speed')].filter(node=>!node.disabled&&node.getClientRects().length&&getComputedStyle(node).visibility==='visible');
-      const control=target.find(node=>node.matches('select'))||target[0]||$('hub-chat-more');
+      const control=target.find(node=>node.matches('select'))||target[0]||overview;
       if(overview.contains(control))control.scrollIntoView({block:'nearest',inline:'nearest'});
       control.focus({preventScroll:true});schedule();
     };
@@ -4485,9 +4961,21 @@ $('hub-chat-doc-slot').addEventListener('click',event=>{
     closeNav();if(!unwind)requestAnimationFrame(reveal);
   });
   overview.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || event.isComposing || !app.classList.contains('viewport-compact')) return;
-    event.preventDefault();
-    setOverview(false); ($('hub-chat-more').hidden?overviewToggle:isMobile()?$('btn-menu'):$('hub-chat-model')).focus({preventScroll:true}); schedule();
+    if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+    // The browser handles Escape inside the native picker. Do not collapse
+    // its parent too: this would move focus away from the unchanged select.
+    if (document.documentElement.classList.contains('hub-desk') &&
+        CSS.supports('selector(select:open)') && document.querySelector('select:open')) return;
+    if (app.classList.contains('viewport-compact')) {
+      event.preventDefault();
+      setOverview(false);
+      ($('hub-chat-more').hidden ? overviewToggle : isMobile() ? $('btn-menu') : ($('hub-chat-model') || overview)).focus({preventScroll:true});
+    } else if ($('model-controls').classList.contains('expanded')) {
+      event.preventDefault();
+      setModelExpanded(false);
+      $('model-summary').focus({preventScroll:true});
+    }
+    schedule();
   });
   const variable = (name, value) => {
     if (app.style.getPropertyValue(name) !== value) app.style.setProperty(name, value);
@@ -4545,12 +5033,15 @@ $('hub-chat-doc-slot').addEventListener('click',event=>{
     const questionOpen = document.body.classList.contains('prompt-open');
     const expandedPanel = panels.querySelector(':scope > details[open], :scope > .hub-progress details[open]');
     const reserve = questionOpen ? 0 : compact ? Math.min(220, height * (expandedPanel || overview.classList.contains('expanded') ? 0.18 : 0.44)) : Math.min(48, height * 0.12);
-    const panelStrip = compact && panels.querySelector('.hub-activity:not(.hidden), .hub-progress:not(.hidden), .hub-artifacts:not(.hidden)') ? 44 : 0;
+    const artifacts = panels.querySelector(':scope > .hub-artifacts:not(.hidden)');
+    const stripHeight = artifacts ? 46 : 44;
+    const panelStrip = compact && (artifacts || panels.querySelector('.hub-activity:not(.hidden), .hub-progress:not(.hidden)')) ? stripHeight : 0;
     const composerChrome = Math.max(0, outerHeight(composer) - composer.querySelector('.composer-row').getBoundingClientRect().height);
     const editorLimit = Math.max(46, Math.min(160, Math.floor(height * 0.32), height - fixed - composerChrome - historyPadding - reserve - panelStrip));
     variable('--editor-max-height', Math.floor(editorLimit) + 'px');
     autogrow();
-    const panelLimit = Math.max(questionOpen ? 96 : 44, Math.min(height * 0.42, height - fixed - outerHeight(composer) - historyPadding - reserve));
+    // Even with a short visual viewport, leave room below the pinned disclosure.
+    const panelLimit = Math.max(questionOpen || artifacts?.open ? 96 : stripHeight, Math.min(height * 0.42, height - fixed - outerHeight(composer) - historyPadding - reserve));
     variable('--session-panels-max-height', Math.floor(panelLimit) + 'px');
     if (followCaret) input.scrollTop = input.scrollHeight;
     const focused = document.activeElement;
@@ -4595,6 +5086,7 @@ let filterDebounce = null;
 document.addEventListener('input', (e) => {
   if (e.target.id !== 's-filter') return;
   state.filter = e.target.value;
+  e.target.closest('.sessions-wrap').scrollTop = 0;
   clearTimeout(filterDebounce);
   sessionSearchVersion++;
   filterDebounce = setTimeout(() => { if (sessionSearchMode === 'messages') searchSessionMessages(); else renderSessions(); }, 300);
@@ -4650,24 +5142,17 @@ window.HubActivity?.init({
   markdown: mdBlocks,
   openSession: (agentId, key) => agentId === state.agent ? selectSession(key) : selectAgent(agentId, key),
   onClearErrors: () => { state.errors = []; },
+  isRunConfirmed: (agent, key) => agent === state.agent && key === state.current && state.running,
   onState: (snapshot, observed) => {
     if (snapshot.agentId !== state.agent || snapshot.sessionKey !== state.current) return;
-    if (snapshot.connected && snapshot.hasActiveRun === true && observed?.active) {
-      setRunning(snapshot.agentId, snapshot.sessionKey, true);
-      if (observed.runId && RUN.key === snapshot.sessionKey) RUN.runId = observed.runId;
-      if (observed.startedAt && Number.isFinite(Number(observed.startedAt))) RUN.startedAt = Number(observed.startedAt);
-    } else if (isObservedIdle(snapshot.agentId, snapshot.sessionKey, observed)) {
-      setRunning(snapshot.agentId, snapshot.sessionKey, false);
-      if (state.streamBubble) {
-        clearTimeout(state.streamRenderTimer); state.streamRenderTimer = null;
-        if (!state.streamText.trim()) state.streamBubble.el.remove();
-        else {
-          if (!selectionInStreamBubble()) renderRich(state.streamBubble.body, state.streamText);
-          state.streamBubble.el.classList.remove('streaming', 'thinking');
-          if (observed.runId) state.streamBubble.el.dataset.runId = observed.runId;
-        }
+    if (snapshot.connected && snapshot.hasActiveRun === true && observed?.active && !observed.uncertain
+        && !isSettledRun({agentId: snapshot.agentId, sessionKey: snapshot.sessionKey, runId: observed.runId})) {
+      if (!state.running) confirmRunHint(snapshot.agentId, snapshot.sessionKey);
+      else if (RUN.key === snapshot.sessionKey && RUN.runId && RUN.runId === observed.runId) {
+        if (observed.startedAt && Number.isFinite(Number(observed.startedAt))) RUN.startedAt = Number(observed.startedAt);
       }
-      state.streamBubble = null; state.streamText = ''; clearLiveTools();
+    } else if (isObservedIdle(snapshot.agentId, snapshot.sessionKey, observed)) {
+      acceptNativeIdle(snapshot.agentId, snapshot.sessionKey);
     }
     renderRunStatus();
   },
@@ -4745,5 +5230,9 @@ window.HubVoice?.init({
   writeDraft: (draft, owner) => writeDraft(draft, owner.agent, owner.key),
   saveDraft, restoreDraft, updateComposer: updateComposerState,
   refreshHistory: owner => { if (owner.agent === state.agent && owner.key === state.current) reloadFinalMessages(owner.key); },
+});
+window.HubTalk?.init({
+  context: voiceContext,
+  fetch: hubFetch,
 });
 boot();

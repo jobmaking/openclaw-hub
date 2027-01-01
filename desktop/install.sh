@@ -17,7 +17,7 @@ node -e 'const [major,minor]=process.versions.node.split(".").map(Number);proces
 node -e 'const fs=require("node:fs");const p=process.argv[1];process.exit(require(p+"/package.json").version===fs.readFileSync(p+"/VERSION","utf8").trim()?0:1)' "$ROOT/desktop" || die 'VERSION y package.json no coinciden'
 if [ -e "$APP_DIR/current" ] && [ ! -L "$APP_DIR/current" ]; then die 'current existe y no es un enlace; no se ha tocado'; fi
 mkdir -p "$RELEASE" "$APPS_DIR" "${HUB_BIN_DIR:-$HOME/.local/bin}"
-for filename in package.json package-lock.json VERSION CHANGELOG.md main.cjs core.cjs notifications.cjs preload.cjs shell.html shell.css shell.js; do
+for filename in package.json package-lock.json VERSION CHANGELOG.md main.cjs core.cjs workspace.cjs notifications.cjs preload.cjs shell.html shell.css shell.js; do
   install -m 644 "$ROOT/desktop/$filename" "$RELEASE/$filename"
 done
 install -m 644 "$ROOT/public/icons/hub-v2/icon-512.png" "$RELEASE/icon.png"
@@ -36,6 +36,7 @@ for candidate in /opt/google/chrome/chrome-sandbox /usr/lib/chromium/chrome-sand
   fi
 done
 node --check "$RELEASE/main.cjs"
+node --check "$RELEASE/workspace.cjs"
 node --check "$RELEASE/notifications.cjs"
 install -m 755 "$ROOT/desktop/openclaw-hub-desktop" "$APP_DIR/openclaw-hub-desktop"
 install -m 755 "$ROOT/desktop/openclaw-hub-browser" "$APP_DIR/openclaw-hub-browser"

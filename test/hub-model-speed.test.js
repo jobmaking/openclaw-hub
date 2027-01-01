@@ -19,7 +19,7 @@ test('native output count and monotonic duration; only exact instance; duplicate
   event(0,'agent',start); event(300,'chat',delta); event(700,'agent',usage); event(5,'agent',usage);
   event(1500,'session.message',msg()); event(10,'chat',final); event(0,'session.message',msg()); event(0,'chat',final);
   assert.deepEqual(rows().map(({at,...r})=>r),[{provider:'ollama',model:'qwen:4b',runId:'r',outputTokens:40,durationMs:1000,firstTextMs:300,count:1,median:40}]);
-  assert.deepEqual(rows('new'),[]); assert.deepEqual(speed.list('b','k','s1'),[]); assert.deepEqual(events,[['a','k']]);
+  assert.deepEqual(rows('new'),[]); assert.deepEqual(speed.list('b','k','s1'),[]); assert.deepEqual(events,[['a','k'],['a','k']]);
   assert.ok(!JSON.stringify([...speed.runs]).includes('not retained'));
 });
 test('requires exact run, correct finish and genuine output count; skips retries, tool turns and disconnect', () => {
@@ -62,4 +62,19 @@ test('live pace counts text fragments, not first-fragment bursts or tool pauses'
   t = 8200; assert.equal(pace.live(),null);
   assert.equal(pace.finish('r'),2*estimate(text)/1.5);
   pace.push('r2','single fragment',false); assert.equal(pace.finish('r2'),null);
+});
+
+
+test('native cumulative turn rate covers tools without polluting per-model comparisons', () => {
+  const { event, rows, speed } = fixture();
+  event(0,'agent', {...start,sessionId:'s1'});
+  event(800,'agent', usage);
+  event(40,'session.tool',{});
+  event(1160,'agent', {...usage,seq:4,data:{outputTokens:80}});
+  event(10,'chat', final);
+  assert.deepEqual(rows(),[]);
+  assert.equal(speed.lastTurn('a','k','s1').outputTokens,80);
+  assert.equal(speed.lastTurn('a','k','s1').durationMs,2000);
+  assert.equal(speed.lastTurn('a','k','replaced'),null);
+  assert.equal(speed.lastTurn('b','k','s1'),null);
 });

@@ -20,6 +20,42 @@ function icon(name) {
   use.setAttribute('href', '#i-' + name); svg.appendChild(use); return svg;
 }
 
+const fileFamilies = {
+  pdf: 'pdf', doc: 'text', docx: 'text', txt: 'text', md: 'text', odt: 'text',
+  csv: 'sheet', xls: 'sheet', xlsx: 'sheet', ods: 'sheet',
+  jpeg: 'image', jpg: 'image', png: 'image', webp: 'image', svg: 'image',
+  zip: 'archive', rar: 'archive', '7z': 'archive', tar: 'archive', gz: 'archive',
+};
+const fileDate = new Intl.DateTimeFormat('es-ES', {day:'numeric', month:'short', hour:'2-digit', minute:'2-digit', hour12:false});
+function describeDownload(parts, item) {
+  const {name, fileIcon, stamp} = parts;
+  if (name.title !== item.name) {
+    // Keep the distinguishing end readable without changing what is copied or searched.
+    const full = String(item.name || '');
+    const ext = full.match(/\.([a-z0-9]{1,6})$/i)?.[1]?.toLowerCase() || '';
+    fileIcon.dataset.kind = Object.hasOwn(fileFamilies, ext) ? fileFamilies[ext] : 'other';
+    const tag = document.createElement('span'); tag.textContent = ext && ext.length <= 4 ? ext.toUpperCase() : '';
+    fileIcon.replaceChildren(icon(tag.textContent ? 'paper' : 'file'), tag);
+    fileIcon.setAttribute('aria-hidden', 'true');
+    name.title = full;
+    const stem = document.createElement('span'), suffix = document.createElement('span');
+    const tail = Array.from(full).slice(-Math.max(11, ext.length + 5)).join('');
+    const split = full.length > 21 ? full.length - tail.length : full.length;
+    stem.textContent = full.slice(0, split); suffix.textContent = full.slice(split);
+    name.replaceChildren(stem, suffix);
+  }
+  if (parts.startedAt !== item.startedAt) {
+    parts.startedAt = item.startedAt;
+    const date = new Date(item.startedAt);
+    const known = Number.isFinite(item.startedAt) && item.startedAt > 0 && Number.isFinite(date.getTime());
+    stamp.hidden = !known;
+    if (known) {
+      stamp.dateTime = date.toISOString(); stamp.title = 'Inicio de descarga: ' + date.toLocaleString('es-ES');
+      stamp.textContent = fileDate.format(date).replace(',', ' ·');
+    }
+  }
+}
+
 function makeRow(item) {
   const row = document.createElement('article'); row.className = 'download-card'; row.setAttribute('role', 'listitem'); row.dataset.id = item.id;
   const heading = document.createElement('div'); heading.className = 'file-heading';
@@ -27,18 +63,47 @@ function makeRow(item) {
   const details = document.createElement('div'); details.className = 'file-details';
   const name = document.createElement('div'); name.className = 'file-name';
   const meta = document.createElement('div'); meta.className = 'file-meta';
-  details.append(name, meta); heading.append(fileIcon, details);
+  const info = document.createElement('div'); info.className = 'file-info';
+  const stamp = document.createElement('time'); stamp.hidden = true;
+  info.append(meta, stamp);
+  details.append(name, info); heading.append(fileIcon, details);
   const progress = document.createElement('div'); progress.className = 'file-progress';
   progress.setAttribute('role', 'progressbar'); progress.setAttribute('aria-valuemin', '0'); progress.setAttribute('aria-valuemax', '100');
   const fill = document.createElement('span'); progress.appendChild(fill);
   const actions = document.createElement('div'); actions.className = 'file-actions';
   const pause = document.createElement('button'); pause.dataset.action = 'pause';
   const cancel = document.createElement('button'); cancel.dataset.action = 'cancel'; cancel.className = 'cancel-download'; cancel.textContent = 'Cancelar';
-  const reveal = document.createElement('button'); reveal.dataset.action = 'reveal'; reveal.textContent = 'Mostrar en carpeta ↗';
+  const reveal = document.createElement('button'); reveal.dataset.action = 'reveal'; reveal.append(icon('folder')); reveal.title = 'Mostrar en carpeta';
   actions.append(pause, cancel, reveal); row.append(heading, progress, actions);
-  const parts = { row, fileIcon, name, meta, progress, fill, pause, cancel, reveal, complete: false };
+  const parts = { row, fileIcon, name, meta, progress, fill, pause, cancel, reveal, stamp };
   rows.set(item.id, parts); return parts;
 }
+
+let filter = 'all';
+const normalize = text => String(text || '').toLocaleLowerCase('es').normalize('NFD').replace(/\p{M}/gu, '');
+function filterHistory() {
+  const query = normalize($('history-search').value.trim());
+  const downloads = state.downloads || [];
+  let count = 0;
+  for (const item of downloads) {
+    const group = ['completed','progressing'].includes(item.state) ? item.state : 'failed';
+    const show = (filter === 'all' || group === filter) && normalize(item.name).includes(query);
+    const parts = rows.get(item.id);
+    if (parts) parts.row.hidden = !show;
+    if (show) count++;
+  }
+  $('no-matches').hidden = !downloads.length || count > 0;
+  $('history-tools').hidden = !downloads.length;
+  $('drawer-count').textContent = downloads.length ? (filter === 'all' && !query ? String(count) : count + ' de ' + downloads.length) : '';
+  $('clear-history').hidden = Boolean(query) || filter !== 'all' || !downloads.some(item => item.state !== 'progressing' && !item.resumable);
+  for (const btn of $('history-filter').children) btn.setAttribute('aria-pressed', String(btn.dataset.filter === filter));
+}
+function changeFilter(next) {
+  filter = next; filterHistory(); document.querySelector('.downloads-scroll').scrollTop = 0;
+}
+$('history-filter').addEventListener('click', event => { if (event.target.dataset.filter) changeFilter(event.target.dataset.filter); });
+$('history-search').addEventListener('input', () => changeFilter(filter));
+$('reset-history').addEventListener('click', () => { $('history-search').value = ''; changeFilter('all'); $('history-search').focus(); });
 
 function renderDownloads(downloads) {
   const visible = new Set(downloads.map((item) => item.id));
@@ -46,11 +111,11 @@ function renderDownloads(downloads) {
   const list = $('download-list');
   downloads.forEach((item, index) => {
     const parts = rows.get(item.id) || makeRow(item);
-    const { row, fileIcon, name, meta, progress, fill, pause, cancel, reveal } = parts;
+    const { row, meta, progress, fill, pause, cancel, reveal } = parts;
     if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
-    row.dataset.state = item.state; name.textContent = item.name; name.title = item.name;
+    row.dataset.state = item.state; describeDownload(parts, item);
     const completed = item.state === 'completed', active = item.state === 'progressing';
-    if (completed !== parts.complete) { fileIcon.replaceChildren(icon(completed ? 'check' : 'file')); parts.complete = completed; }
+    parts.stamp.hidden = !completed || !parts.stamp.dateTime;
     const percentage = item.total ? Math.min(100, Math.round(item.received / item.total * 100)) : 0;
     if (completed) meta.textContent = 'Guardado · ' + bytes(item.received);
     else if (item.state === 'cancelled') meta.textContent = 'Descarga cancelada';
@@ -71,12 +136,23 @@ function renderDownloads(downloads) {
     reveal.hidden = !completed; reveal.setAttribute('aria-label', 'Mostrar ' + item.name + ' en carpeta');
   });
   $('downloads-empty').hidden = downloads.length > 0;
-  $('drawer-count').textContent = downloads.length ? String(downloads.length) : '';
-  $('clear-history').hidden = !downloads.some((item) => !['progressing'].includes(item.state) && !item.resumable);
+  filterHistory();
 }
 
 function render(next) {
+  if ((!state.downloadsOpen && next.downloadsOpen) || next.downloads.length > (state.downloads || []).length || !next.downloads.length) {
+    filter = 'all'; $('history-search').value = '';
+  }
   state = next;
+  document.body.classList.toggle('concentrate', state.focusMode);
+  $('focus-mode').setAttribute('aria-pressed', String(state.focusMode));
+  $('focus-mode').querySelector('span').textContent = state.focusMode ? 'Mostrar lateral' : 'Concentración';
+  $('focus-mode').title = (state.focusMode ? 'Mostrar barra lateral' : 'Modo concentración') + ' · Ctrl+Mayús+B';
+  $('ui-version').textContent = 'HUB ' + (state.uiVersion || '—');
+  $('update-interface').hidden = !state.available || state.loading || Boolean(state.loadError);
+  $('update-interface').disabled = Boolean(state.updateBusy);
+  $('update-interface').textContent = 'Actualizar HUB a ' + state.available;
+  for (const btn of document.querySelectorAll('.desk-tools button')) btn.disabled = state.loading || Boolean(state.loadError);
   document.body.classList.toggle('downloads-open', state.downloadsOpen);
   $('downloads').hidden = !state.downloadsOpen;
   $('download-toggle').setAttribute('aria-expanded', String(state.downloadsOpen));
@@ -89,7 +165,9 @@ function render(next) {
   $('server').classList.toggle('insecure', !state.secure);
   $('server').title = (state.secure ? 'Conexión cifrada · ' : 'Conexión sin cifrar · ') + state.host;
   $('zoom-value').textContent = state.zoom + ' %'; $('app-version').textContent = state.version;
-  $('status-message').textContent = state.toast || 'Archivos, capturas e ideas. Todo en la conversación.';
+  const message = state.toast || (state.loadError ? 'Hub no está disponible.' : state.loading ? 'Abriendo Hub…' : state.available ? 'Hay una interfaz nueva. Actualiza cuando termines.' : count ? count + (count === 1 ? ' descarga en curso' : ' descargas en curso') : state.focusMode ? 'Concentración · Ctrl + Mayús + B para volver' : 'Ctrl + K   Buscar en el HUB');
+  if ($('status-message').textContent !== message) $('status-message').textContent = message;
+  $('status-message').title = message;
   $('status-message').classList.toggle('toast', Boolean(state.toast));
   const notificationLabels = { ready: 'Preguntas y permisos, también con Hub minimizado.', connecting: 'Conectando los avisos del Hub.',
     disconnected: 'Avisos en pausa: Hub está desconectado.', 'signed-out': 'Inicia sesión para recibir avisos.',
@@ -124,7 +202,7 @@ document.addEventListener('click', (event) => {
   if (name === 'downloads') command('downloads', !state.downloadsOpen);
   else if (name === 'notifications') command('notifications', !state.notifications);
   else if (name === 'microphone') command('microphone', !state.microphone);
-  else if (name === 'downloads-close') { command('downloads', false); $('download-toggle').focus(); }
+  else if (name === 'downloads-close') command('downloads', false);
   else if (name === 'find-close') command('find', false);
   else if (name === 'zoom-out') command('zoom', -1);
   else if (name === 'zoom-in') command('zoom', 1);

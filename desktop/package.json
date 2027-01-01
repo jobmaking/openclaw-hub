@@ -1,13 +1,13 @@
 {
   "name": "openclaw-hub-desktop",
   "productName": "Hub",
-  "version": "1.0.8-community.1",
+  "version": "1.1.1-community.1",
   "private": true,
   "description": "Hub desktop for Linux, with native file transfers",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/core.test.cjs test/notifications.test.cjs",
+    "test": "node --test test/core.test.cjs test/notifications.test.cjs test/workspace.test.cjs test/community-release.test.cjs",
     "test:desktop": "node test/desktop-check.cjs",
     "test:reload": "xvfb-run -a -s '-screen 0 1360x900x24' node test/desktop-check.cjs",
     "test:microphone": "node test/microphone-check.cjs",

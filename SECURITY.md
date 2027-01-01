@@ -28,6 +28,19 @@ that proxy and direct access is prevented.
   audio must not be committed, published or exposed through a proxy.
 - Only configure loopback HTTP voice-service URLs. The Hub does not fall back to
   another machine, cloud provider or public endpoint.
+- Projects and Work metadata are saved under `data/` with mode `0600` and are
+  scoped to each authenticated account. They store references and annotations,
+  not copies of messages. Back them up privately and never publish them.
+- Optional reminders stay disabled unless the operator supplies private policy
+  files (`data/hub-agenda.json` or `data/hub-agenda-chats.json`, mode `0600`).
+  Reminder lines are removed from shared history, live streams and speech, but
+  ordinary messages in a shared chat remain shared: do not place private content
+  in a shared conversation. The optional connector requires a separate endpoint
+  and per-agent secret file outside the workspace; no connector credentials or
+  mailbox access are included.
+- The internal support integration and its reserved session partition are
+  not part of this edition. Every conversation authorized for an account stays
+  in the general view; do not treat a hidden selector as an access boundary.
 
 Report vulnerabilities privately using [GitHub security advisories](https://github.com/jobmaking/openclaw-hub/security/advisories/new),
 not a public issue containing exploit details or secrets. No response-time or

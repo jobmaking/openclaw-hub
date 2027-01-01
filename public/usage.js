@@ -93,7 +93,10 @@
     if (!windows.length) { close(); return; }
     for (const w of windows) {
       const item = node('span', null, 'usage-mini');
-      item.append(node('span', label(w) + ' · ' + format(Math.round((100-w.usedPercent)*10)/10) + ' % restante'));
+      const remaining = Math.round((100-w.usedPercent)*10)/10;
+      const text = label(w) + ' · ' + format(remaining) + '%';
+      item.setAttribute('aria-label', label(w) + ': ' + format(remaining) + ' % restante');
+      item.append(node('span', text));
       const bar = node('span', null, 'usage-track'); const fill = node('span'); fill.style.width = (100-w.usedPercent)+'%'; bar.append(fill); item.append(bar);
       el.append(item);
     }

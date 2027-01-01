@@ -31,8 +31,10 @@ test('real Hub advertises workInbox inside capabilities and keeps the API privat
   assert.equal(res?.status,200);
   const branding=await res.json();assert.equal(branding.capabilities?.workInbox,true);assert.equal(branding.workInbox,undefined);
   assert.equal(branding.capabilities?.artifactMedia,true);
+  assert.equal(branding.capabilities?.artifactHtml,true);
   assert.equal((await get('/api/work-inbox')).status,401);
   assert.equal((await get('/api/artifact-media')).status,401);
+  assert.equal((await get('/api/artifact-html')).status,401);
   const login=await get('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({u:'fixture',p:password})});
   assert.equal(login.status,200);const cookie=login.headers.getSetCookie()[0]?.split(';')[0];assert.ok(cookie);
   const authed=await get('/api/work-inbox',{headers:{Cookie:cookie}});assert.equal(authed.status,200);

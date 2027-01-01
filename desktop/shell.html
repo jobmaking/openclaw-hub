@@ -28,18 +28,29 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8a8 8 0 1 0 0 8M20 3v6h-6"/></symbol>
     <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></symbol>
+    <symbol id="i-focus" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5M9 12h6"/></symbol>
+    <symbol id="i-diagonal" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+    <symbol id="i-paper" viewBox="0 0 32 38"><path d="M5 34V5Q5 3 7 3H19L27 11V33Q27 35 25 35H7Q5 35 5 33ZM19 3V11H27"/></symbol>
+    <symbol id="i-work" viewBox="0 0 24 24"><path d="M6 4h12l4 10v6H2v-6ZM2 14h6l2 3h4l2-3h6"/></symbol>
   </svg>
 
   <header class="titlebar">
     <div class="identity">
       <button class="app-mark" data-command="reload" aria-label="Volver al HUB" title="Volver al HUB · Ctrl+R"><svg><use href="#i-mark"/></svg></button>
       <span class="app-name">Hub</span>
-      <span class="identity-divider"></span>
-      <span class="app-tagline">Tu espacio de trabajo</span>
+      <span class="app-tagline">Linux</span>
     </div>
+    <div class="desk-tools" role="group" aria-label="Herramientas de escritorio">
+      <button class="tool-button" data-command="focus-mode" aria-pressed="false" id="focus-mode" aria-label="Modo concentración" title="Ocultar o mostrar la barra lateral · Ctrl+Mayús+B" aria-keyshortcuts="Control+Shift+B"><svg><use href="#i-focus"/></svg><span>Concentración</span></button>
+      <button class="tool-button" data-command="find" aria-label="Buscar en la conversación" title="Buscar en la conversación · Ctrl+F"><svg><use href="#i-search"/></svg><span>Buscar en el chat</span><kbd>Ctrl F</kbd></button>
+      <button class="tool-button shortcut" data-command="directory" title="Buscar en el HUB · Ctrl+K" aria-label="Buscar en el HUB"><svg><use href="#i-search"/></svg><span>Buscar en HUB</span></button>
+      <button class="tool-button shortcut" data-command="projects" title="Proyectos" aria-label="Proyectos"><svg><use href="#i-folder"/></svg><span>Proyectos</span></button>
+      <button class="tool-button shortcut" data-command="work" title="Mi trabajo" aria-label="Mi trabajo"><svg><use href="#i-work"/></svg><span>Mi trabajo</span></button>
+    </div>
+    <div class="drag-space"></div>
     <div class="title-actions">
       <span class="server" id="server" title="Servidor del Hub"><svg><use href="#i-lock"/></svg><span id="server-name">Hub</span></span>
-      <button class="attach-button" data-command="attach" title="Adjuntar archivos · Ctrl+O"><svg><use href="#i-attach"/></svg><span>Adjuntar</span></button>
+      <button class="attach-button" data-command="attach" aria-label="Adjuntar archivos" title="Adjuntar archivos · Ctrl+O"><svg><use href="#i-attach"/></svg><span>Adjuntar</span></button>
       <button class="icon-button download-toggle" id="download-toggle" data-command="downloads" aria-label="Abrir descargas" title="Descargas · Ctrl+J" aria-expanded="false"><svg><use href="#i-download"/></svg><span id="download-count" class="count" hidden></span></button>
       <button class="icon-button" id="microphone-toggle" data-command="microphone" aria-label="Permiso de micrófono desactivado. Pulsa para activarlo." title="Permiso de micrófono desactivado. Pulsa para activarlo." aria-pressed="false"><svg><use href="#i-mic"/></svg></button>
       <button class="icon-button" id="notification-toggle" data-command="notifications" aria-label="Notificaciones del escritorio" title="Notificaciones del escritorio" aria-pressed="true"><svg><use href="#i-bell"/></svg></button>
@@ -74,9 +85,19 @@
     </section>
 
     <aside class="downloads" id="downloads" aria-label="Descargas" hidden>
-      <div class="drawer-heading"><div><span class="eyebrow">EN TU EQUIPO</span><h2>Descargas <span id="drawer-count"></span></h2></div><button class="icon-button" data-command="downloads-close" aria-label="Cerrar descargas" title="Cerrar descargas"><svg><use href="#i-close"/></svg></button></div>
-      <button class="directory" data-command="folder" title="Abrir la carpeta de descargas"><span class="directory-icon"><svg><use href="#i-folder"/></svg></span><span><strong>Carpeta de descargas</strong><span id="directory-path"></span></span><span class="directory-arrow">↗</span></button>
+      <div class="drawer-heading"><div><h2>Descargas <span id="drawer-count" aria-live="polite" aria-atomic="true"></span></h2></div><button class="icon-button" data-command="downloads-close" aria-label="Cerrar descargas" title="Cerrar descargas"><svg><use href="#i-close"/></svg></button></div>
+      <button class="directory" data-command="folder" title="Abrir la carpeta de descargas"><span class="directory-icon"><svg><use href="#i-folder"/></svg></span><span><strong>Carpeta de descargas</strong><span id="directory-path"></span></span><span class="directory-arrow" aria-hidden="true"><svg><use href="#i-diagonal"/></svg></span></button>
+      <div class="history-tools" id="history-tools">
+        <div class="file-search"><svg aria-hidden="true"><use href="#i-search"/></svg><input id="history-search" type="search" placeholder="Buscar por nombre…" aria-label="Buscar en descargas" autocomplete="off" maxlength="180"></div>
+        <div id="history-filter" role="group" aria-label="Estado de las descargas">
+          <button data-filter="all" aria-pressed="true">Todas</button>
+          <button data-filter="progressing" aria-pressed="false">En curso</button>
+          <button data-filter="completed" aria-pressed="false">Guardadas</button>
+          <button data-filter="failed" aria-pressed="false">Otras</button>
+        </div>
+      </div>
       <div class="downloads-scroll">
+        <div id="no-matches" hidden><span role="status">No hay descargas con ese filtro.</span><button id="reset-history">Ver todas</button></div>
         <div id="downloads-empty" class="empty-state"><span class="empty-icon"><svg><use href="#i-download"/></svg></span><h3>Todo lo que recibas, aquí.</h3><p>Descarga un archivo desde el chat.<br>Lo guardaremos en tu equipo.</p><span class="empty-shortcut"><kbd>Ctrl</kbd> + <kbd>J</kbd> para volver aquí</span></div>
         <div id="download-list" class="download-list" role="list" aria-label="Archivos descargados"></div>
       </div>
@@ -85,9 +106,11 @@
   </main>
 
   <footer class="statusbar">
-    <span class="desktop-label"><span class="desktop-dot"></span>Hub para Linux</span>
+    <span class="desktop-label">Linux <span id="app-version">—</span></span>
+    <button id="ui-version" data-command="check-interface" title="Comprobar versión de la interfaz">HUB —</button>
+    <button id="update-interface" data-command="update-interface" title="Cargar la nueva interfaz web del HUB" hidden>Actualizar HUB</button>
     <span id="status-message" role="status" aria-live="polite">Archivos, capturas e ideas. Todo en la conversación.</span>
-    <div class="footer-controls"><button data-command="zoom-out" aria-label="Reducir tamaño del texto" title="Reducir texto · Ctrl+−">−</button><button data-command="zoom-reset" id="zoom-value" title="Restablecer texto · Ctrl+0">100 %</button><button data-command="zoom-in" aria-label="Aumentar tamaño del texto" title="Aumentar texto · Ctrl++">+</button><span id="app-version">1.0.4</span></div>
+    <div class="footer-controls"><button data-command="zoom-out" aria-label="Reducir tamaño del texto" title="Reducir texto · Ctrl+−">−</button><button data-command="zoom-reset" id="zoom-value" title="Restablecer texto · Ctrl+0">100 %</button><button data-command="zoom-in" aria-label="Aumentar tamaño del texto" title="Aumentar texto · Ctrl++">+</button></div>
   </footer>
 </body>
 </html>

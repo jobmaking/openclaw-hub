@@ -130,11 +130,21 @@ try {
     document.querySelector('.pending-questions-label').textContent = '2';
     document.querySelector('#btn-stop').classList.remove('hidden');
    }); await settle(page);
+   // In the compact composer, attachment and voice live behind the tools button.
+   const compactTools = await page.locator('#btn-tools').isVisible();
+   if (compactTools) {
+     await page.locator('#btn-tools').click(); await settle(page);
+     check('tools disclosure opens ' + width, await page.locator('#btn-tools').getAttribute('aria-expanded') === 'true');
+   }
    await shot(page, width + '-all-actions');
    check('pending, Skills, details, microphone, STOP and Send stay hittable ' + width, await page.evaluate(() => [...(innerWidth <= 820 ? ['btn-menu'] : []), 'btn-skill-review', 'btn-pending-questions', 'btn-session-overview', 'btn-attach', 'btn-voice', 'btn-stop', 'btn-send'].every(id => {
     const node = document.getElementById(id), r = node.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
     return r.width >= 38 && r.height >= 40 && r.left >= 0 && r.right <= innerWidth && r.bottom <= visualViewport.height && (hit === node || node.contains(hit));
    })));
+   if (compactTools) {
+     await page.locator('#btn-tools').click(); await settle(page);
+     check('tools disclosure closes ' + width, await page.locator('#btn-tools').getAttribute('aria-expanded') === 'false');
+   }
    const cdp = await context.newCDPSession(page);
    await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 28, bottom: 18, left: 0, right: 0 } }); await settle(page);
    check('compact header respects top safe area ' + width, await page.locator('#chat-header').evaluate(node => parseFloat(getComputedStyle(node).paddingTop) >= 30));

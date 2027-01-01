@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.10.3-community.1 — 2027-01-01
+
+- Web 1.10.3-community.1 and optional Linux desktop 1.1.1-community.1.
+- Include the polished workspace: dark select menus, native pickers, Escape
+  handling, shared panel surfaces, whole desktop rows and compact chat panels.
+- Add the dedicated agent rail, explicit composer recipient and stable vector
+  identities; agents without a bundled design use accessible deterministic
+  initials and tones.
+- Add account-scoped projects and global search (Ctrl/Cmd + K) over permitted
+  agents, titles, messages and recent work without copying conversations.
+- Add optional private reminders with account-scoped receipts, quiet hours,
+  grouped notices and reminder lines removed from shared history and speech.
+  Reminders stay disabled unless the operator supplies a private policy.
+- The community edition keeps every authorized conversation in its general view;
+  the internal support integration, its backend routes and its selector
+  are not included. `PANEL_TENANT` remains explicitly rejected.
+- Linux desktop 1.1.1-community.1 adds compact searchable downloads with file
+  type and start time, dark title-bar polish, focus mode, workspace shortcuts and
+  a manual guarded interface refresh. Configuration, profile, launcher and
+  application id remain separate from an existing installation.
+- Refresh the pinned dependency tree, including the patched ws 8.23.1 release,
+  and extend the isolated test suites for projects, reminders, local realtime
+  proxy, agent presentation and community release checks.
+
 ## 1.4.30-community.1
 
 - Show estimated visible-text tokens per second while a reply streams. The Velocity dialog also shows verified final usage when the gateway supplies it. No provider credentials, extra model calls, or tracking are needed.

@@ -8,18 +8,22 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Hub">
 <title>Hub · Agentes</title>
-<meta name="hub-ui-version" content="1.4.30-community.1">
-<link rel="stylesheet" href="style.css?v=43">
+<meta name="hub-ui-version" content="1.10.3-community.1">
+<link rel="stylesheet" href="style.css?v=45">
 <link rel="stylesheet" href="activity.css?v=4">
-<link rel="stylesheet" href="interface.css?v=14">
+<link rel="stylesheet" href="interface.css?v=19">
 <link rel="stylesheet" href="queue.css?v=1">
 <link rel="stylesheet" href="voice.css?v=1">
-<link rel="stylesheet" href="skill-review.css?v=3">
-<link rel="stylesheet" href="usage.css?v=7">
+<link rel="stylesheet" href="talk.css?v=1">
+<link rel="stylesheet" href="skill-review.css?v=4">
+<link rel="stylesheet" href="usage.css?v=11">
 <link rel="icon" type="image/png" sizes="32x32" href="/icons/hub-v2/favicon-32.png">
 <link rel="icon" type="image/svg+xml" href="/icon.svg?v=2">
 <link rel="apple-touch-icon" sizes="180x180" href="/icons/hub-v2/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
+<link rel="stylesheet" href="global-search.css?v=1">
+<link rel="stylesheet" href="hub-projects.css?v=1">
+<link rel="stylesheet" href="agent-desk.css?v=4">
 </head>
 <body>
 
@@ -52,14 +56,20 @@
 
     <!-- Selector de agente -->
     <div id="agent-strip" class="agent-strip"></div>
-    <button id="btn-my-work" type="button" class="work-entry" aria-haspopup="dialog" aria-controls="work-inbox" hidden>Mi trabajo <span aria-hidden="true">›</span></button>
-    <button id="hub-chat-model" class="work-entry" type="button" aria-controls="session-overview" aria-expanded="false" hidden>Modelo, esfuerzo y consumo <span aria-hidden="true">›</span></button>
+    <nav id="hub-shortcuts" aria-label="Herramientas de trabajo" hidden>
+      <button id="hub-search-trigger" type="button" title="Buscar en el HUB (Ctrl + K)" aria-label="Buscar en el HUB" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg></button>
+      <button id="hub-projects-trigger" type="button" aria-haspopup="dialog"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 19V5h7l2 3h9v11z"/></svg>Proyectos</button>
+      <button id="btn-my-work" type="button" class="work-entry" aria-haspopup="dialog" aria-controls="work-inbox" hidden>Mi trabajo <span aria-hidden="true">›</span></button>
+    </nav>
 
     <div class="sessions-wrap">
       <div class="sessions-heading sessions-heading-static">Conversaciones</div>
+      <div class="filter-heading">
       <button id="session-tabs-toggle" class="sessions-heading session-tabs-toggle" type="button" aria-expanded="false" aria-controls="conversation-controls">
-        <span>Conversaciones · <strong id="session-view-current">HUB</strong></span><span class="session-tabs-chevron" aria-hidden="true">▸</span>
+        <span id="filter-summary" aria-live="polite">Filtros y búsqueda</span><span class="session-tabs-chevron" aria-hidden="true">▸</span>
       </button>
+      <button type="button" id="filter-clear" aria-label="Limpiar búsqueda" hidden>Limpiar</button>
+      </div>
       <div id="conversation-controls" class="conversation-controls">
         <div class="session-view-actions" role="group" aria-label="Vista de la lista de conversaciones">
           <button id="btn-session-others" type="button" aria-pressed="false">Otras</button>
@@ -67,8 +77,8 @@
           <button id="btn-session-archive" type="button" class="hidden">Anteriores</button>
         </div>
         <input id="s-filter" class="s-filter hidden" type="search" placeholder="Buscar sesión…" aria-label="Buscar entre las sesiones cargadas" autocomplete="off" autocorrect="off" spellcheck="false">
-        <div id="sessions-notice" class="sessions-notice hidden" role="alert"></div>
       </div>
+      <div id="sessions-notice" class="sessions-notice hidden" role="alert"></div>
       <div id="session-list" class="session-list"></div>
     </div>
 
@@ -93,15 +103,20 @@
       <button id="btn-menu" class="btn-menu" title="Menú" aria-label="Abrir menú"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
       <div class="head-titles">
         <div class="chat-title" id="chat-title">Elige un agente</div>
-        <div class="chat-sub" id="chat-sub"></div>
+        <div class="chat-sub" id="chat-sub" aria-live="polite"></div>
+        <span id="ctx-compact" class="ctx-compact" hidden></span>
       </div>
       <div class="header-right">
         <button id="btn-pending-questions" class="pending-questions hidden" type="button" aria-label="Ver preguntas pendientes">
           <svg class="ui-icon pending-question-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 9a4 4 0 1 1 6 3.45c-1.4.8-2 1.05-2 2.55M12 18h.01"/><circle cx="12" cy="12" r="10"/></svg>
           <svg class="ui-icon work-header-icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M3 12l3-7h12l3 7v7H3zM3 12h5l2 3h4l2-3h5"/></svg>
-          <span class="work-header-name" hidden>Work</span><span class="pending-questions-label" aria-hidden="true"></span>
+          <span class="work-header-name" hidden>Mi trabajo</span><span class="pending-questions-label" aria-hidden="true"></span>
         </button>
         <button id="hub-documents-entry" class="docs-entry" type="button" aria-label="Documentos" title="Documentos" hidden><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6"/></svg><span>Documentos</span></button>
+        <button id="agenda-shortcut" type="button" title="Recordatorios" aria-label="Recordatorios" aria-haspopup="dialog" aria-controls="work-inbox" hidden>
+          <svg width="21" height="21" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.8 1.8M2.5 6 6 2.5M18 2.5 21.5 6M5 22l1.5-2M19 22l-1.5-2"/></svg>
+          <span>Recordatorios</span><b hidden aria-hidden="true"></b>
+        </button>
         <button id="hub-chat-more" class="hub-chat-more" type="button" aria-controls="hub-chat-actions" aria-expanded="false" aria-label="Más acciones" title="Más acciones" hidden>
           <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg>
           <span id="hub-chat-work-count" aria-hidden="true" hidden></span>
@@ -116,16 +131,16 @@
       </div>
     </header>
 
-    <div id="session-overview" class="session-overview">
-    <div class="session-meters" aria-label="Contexto, cuota y velocidad">
-        <div id="ctx-meter" class="ctx-meter hidden" title="Contexto usado">
-          <div class="ctx-bar"><div id="ctx-fill"></div></div>
+    <div id="session-overview" class="session-overview" tabindex="-1">
+    <div class="session-meters" aria-label="Contexto y cuota">
+        <div id="ctx-meter" class="ctx-meter hidden" title="Contexto de la sesión">
+          <div class="ctx-bar" aria-hidden="true"><div id="ctx-fill"></div></div>
           <span id="ctx-text"></span>
+          <span id="ctx-short" class="ctx-short"></span>
         </div>
       <button id="btn-usage" class="usage-open" type="button" aria-haspopup="dialog" aria-label="Ver detalles de cuota y consumo" hidden><span class="usage-caption">Cuota</span><span id="usage-summary">Consultando…</span><span aria-hidden="true">›</span></button>
       <span id="usage-credit-only" class="usage-credit-only" hidden></span>
       <span id="usage-api" class="usage-api" hidden></span>
-      <button id="btn-model-speed" class="model-speed-open" type="button" aria-haspopup="dialog" aria-controls="model-speed-dialog" hidden>Velocidad <strong id="model-speed-inline">Sin datos</strong><span aria-hidden="true">›</span></button>
     </div>
     <div id="session-settings" class="session-settings">
     <div id="model-controls" class="model-controls hidden" role="group" aria-label="Modelo y esfuerzo de esta sesión">
@@ -145,7 +160,7 @@
 
     </div>
 
-    <div id="drop-overlay" class="drop-overlay hidden"><div>📎 Suelta los archivos aquí</div></div>
+    <div id="drop-overlay" class="drop-overlay hidden"><div>Suelta los archivos aquí</div></div>
     <div id="messages" class="messages" role="region" aria-label="Historial del chat" tabindex="0"></div>
     <button id="btn-latest" class="btn-latest hidden" type="button" aria-label="Ir al último mensaje">↓ Ir al último</button>
 
@@ -170,16 +185,32 @@
       <div id="chips" class="chips"></div>
       <div id="voice-draft" class="voice-draft hidden" role="region" aria-label="Borrador de nota de voz"></div>
       <div id="voice-notice" class="voice-notice hidden" role="status" aria-live="polite"></div>
+      <div id="talk-panel" class="talk-panel hidden" role="region" aria-label="Llamada de voz en tiempo real">
+        <div class="talk-head">
+          <span class="talk-dot" aria-hidden="true"></span>
+          <span id="talk-title" class="talk-title">Hablar con el agente</span>
+          <span id="talk-status" class="talk-status" role="status" aria-live="polite"></span>
+        </div>
+        <div class="talk-actions">
+          <button id="talk-audio" class="hidden" type="button">Activar sonido</button>
+          <button id="talk-end" class="talk-end" type="button">Colgar</button>
+        </div>
+        <div id="talk-notice" class="talk-notice hidden" role="status" aria-live="polite"></div>
+      </div>
       <div id="voice-preferences" class="voice-preferences hidden">
         <label><input id="voice-replies" type="checkbox" checked> Responder con voz</label>
         <span class="voice-preference-help">Solo cuando envías una nota de voz</span>
       </div>
       </div>
       <div class="composer-row">
-        <button id="btn-attach" title="Adjuntar archivo" aria-label="Adjuntar archivo"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 12 6-6a3 3 0 0 1 4.25 4.25l-8 8a5 5 0 0 1-7.07-7.07l8-8M7 14l7-7"/></svg></button>
-        <input type="file" id="file-input" multiple hidden>
-        <button id="btn-voice" class="hidden" type="button" title="Grabar nota de voz" aria-label="Grabar nota de voz" aria-pressed="false"></button>
-        <textarea id="input" class="composer-field" rows="1" placeholder="Escribe…" aria-label="Mensaje" aria-describedby="composer-status"></textarea>
+        <button id="btn-tools" type="button" title="Más herramientas" aria-label="Más herramientas" aria-haspopup="true" aria-expanded="false" aria-controls="composer-tools"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+        <div id="composer-tools" class="composer-tools" role="group" aria-label="Herramientas del mensaje">
+          <button id="btn-attach" title="Adjuntar archivo" aria-label="Adjuntar archivo"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 12 6-6a3 3 0 0 1 4.25 4.25l-8 8a5 5 0 0 1-7.07-7.07l8-8M7 14l7-7"/></svg></button>
+          <input type="file" id="file-input" multiple hidden>
+          <button id="btn-voice" class="hidden" type="button" title="Grabar nota de voz" aria-label="Grabar nota de voz" aria-pressed="false"></button>
+          <button id="btn-talk" class="hidden" type="button" title="Hablar en tiempo real" aria-label="Hablar en tiempo real" aria-pressed="false"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14v-4m4 6V8m4 9V7m4 7v-4m4 3V11"/></svg></button>
+        </div>
+        <textarea id="input" class="composer-field" rows="1" placeholder="Escribe…" aria-label="Mensaje" aria-describedby="chat-sub chat-title composer-status"></textarea>
         <button id="btn-stop" class="hidden" title="Parar respuesta actual sin borrar los mensajes en espera" aria-label="Parar respuesta actual sin borrar los mensajes en espera"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg></button>
         <button id="btn-send" class="composer-send" title="Enviar" aria-label="Enviar mensaje"><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
       </div>
@@ -208,12 +239,13 @@
     <button id="work-tab-attention" type="button" role="tab" aria-controls="work-panel" aria-selected="false" tabindex="-1">Te toca <b hidden></b></button>
     <button id="work-tab-review" type="button" role="tab" aria-controls="work-panel" aria-selected="true">Archivos <b hidden></b></button>
     <button id="work-tab-active" type="button" role="tab" aria-controls="work-panel" aria-selected="false" tabindex="-1">En curso <b hidden></b></button>
+    <button id="work-tab-agenda" type="button" role="tab" aria-controls="work-panel" aria-selected="false" tabindex="-1" hidden>Recordatorios <b hidden></b></button>
   </div>
   <form id="work-filter" class="work-filter" role="search" hidden><input id="work-search" type="search" aria-label="Buscar un archivo, asunto o agente" placeholder="Buscar un archivo…" maxlength="100" autocomplete="off"></form>
   </div>
   <p id="work-guide" class="work-guide" hidden></p>
   <p id="work-status" class="work-status" role="status"></p>
-  <section id="work-panel" class="work-panel" role="tabpanel" tabindex="0" aria-labelledby="work-tab-review"><div id="work-list" class="work-list" role="list"></div></section>
+  <section id="work-panel" class="work-panel" role="tabpanel" tabindex="0" aria-labelledby="work-tab-review"><div id="work-list" class="work-list" role="list"></div><section id="work-agenda" hidden></section></section>
   </div>
   <section id="work-reader" class="work-reader" aria-labelledby="work-reader-title" hidden>
     <header class="work-reader-bar">
@@ -262,10 +294,11 @@
 </div>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-<script src="activity.js?v=14"></script>
+<script src="activity.js?v=21"></script>
 <script src="questions.js?v=3"></script>
 <script src="queue.js?v=2"></script>
-<script src="voice.js?v=3"></script>
+<script src="voice.js?v=4"></script>
+<script src="talk.js?v=1"></script>
 <dialog id="usage-dialog" aria-labelledby="usage-title">
   <header><h2 id="usage-title">Consumo</h2><button id="usage-close" type="button" autofocus aria-label="Cerrar consumo">Cerrar</button></header>
   <div class="usage-scroll"><p id="usage-status" role="status" aria-live="polite"></p><div id="usage-content"></div></div>
@@ -276,16 +309,20 @@
   <div class="model-speed-scroll">
     <p id="model-speed-status" role="status" aria-live="polite"></p>
     <p id="model-speed-stream"></p>
+    <p id="model-speed-turn"></p>
     <ul id="model-speed-results" aria-label="Velocidad por modelo"></ul>
-    <p>En directo se estima la velocidad del texto visible, sin contar el razonamiento oculto. Si el proveedor entrega todo el texto de golpe, no hay ritmo de llegada que medir.</p>
+    <p>En directo se estima el ritmo del texto o del razonamiento cuando el modelo los envía por partes. Nunca se muestra ni se guarda el contenido del razonamiento. Si el proveedor entrega todo el texto de golpe, no hay ritmo de llegada que medir.</p>
     <p>Medición final por modelo: tokens de salida divididos por el tiempo desde que arranca el modelo hasta que termina de responder. Incluye la espera del proveedor; no es la velocidad pura del motor.</p>
     <p>Se comparan hasta 8 respuestas por modelo de las últimas 24 horas en este chat. No se estiman tokens a partir del texto ni se cuentan turnos con herramientas, reintentos o sin datos suficientes.</p>
   </div>
 </dialog>
-<script src="stream-pace.js?v=1"></script>
-<script src="model-speed.js?v=2"></script>
+<script src="stream-pace.js?v=2"></script>
+<script src="model-speed.js?v=5"></script>
 <script src="usage.js?v=6"></script>
-<script src="app.js?v=105"></script>
-<script src="skill-review.js?v=5"></script>
+<script src="agent-marks.js?v=2"></script>
+<script src="global-search.js?v=2"></script>
+<script src="hub-projects.js?v=2"></script>
+<script src="app.js?v=125"></script>
+<script src="skill-review.js?v=7"></script>
 </body>
 </html>

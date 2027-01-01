@@ -3,6 +3,38 @@
 Repository: https://github.com/jobmaking/openclaw-hub
 License: MIT. Publication authorized by the project owner on 2026-10-19.
 
+## 1.10.3 candidate review
+
+- Web 1.10.3-community.1 and optional Linux desktop 1.1.1-community.1 source.
+- Include the 1.10 workspace polish and the compatible account-scoped projects,
+  global search, private reminder isolation and optional native reminder
+  connector. The optional plugin ships without any policy, secret, mailbox or
+  service credential.
+- Exclude the internal support integration, its backend routes and its
+  reserved session partition. The community general view must contain every
+  authorized conversation, including roots and descendants from synthetic
+  fixtures; the optional frontend selector is not present in the shipped HTML.
+- Refresh dependency pins including ws 8.23.1, Multer 2.5.0 and patched
+  body-parser 1.20.9; keep the lock/package pair consistent for `npm ci`.
+- Desktop 1.1.1-community.1 keeps its own URL/config, native and browser profiles,
+  launcher, desktop entry and manual guarded interface refresh. Verify the
+  extracted installer under isolated XDG/HUB_BIN_DIR paths and never touch an
+  installed operational profile.
+- Local verification completed in isolation: exported web suite passed
+  (backend audit 94/94, artifact routes 29/29, question contract 61/61,
+  user isolation 27/27, paste fixture TODO OK, voice contract 25/25, usage
+  TODO OK, usage UI 97 checks, model settings TODO OK, skill-review fixtures
+  TODO OK/25, mobile suites 71/107/47, and 98/98 Node unit tests including
+  agenda, projects, talk, identity, model-speed, Work and Documents).
+  Viewer checks passed 393 + 70/70 multimedia; zoom passed 18 PC + 20 touch;
+  desktop unit tests passed 23/23. Compose validation and the isolated image
+  build passed. The isolated desktop installer under separate XDG/HUB_BIN_DIR
+  paths printed 1.1.1-community.1 without changing user profiles, and the
+  installed launcher loaded the exported server on a loopback fixture with the
+  expected origin and 1.10.3-community.1 UI metadata. `PANEL_TENANT` fails
+  closed. Public CI and the anonymous release download remain required after
+  publication is authorized.
+
 ## 1.4.19 candidate review
 
 - Web 1.4.19-community.1 and optional Linux desktop 1.0.8-community.1 source.
@@ -70,6 +102,8 @@ License: MIT. Publication authorized by the project owner on 2026-10-19.
 - Fresh public history; no operational repository history, users, data or credentials.
 - Allowlisted standalone web edition plus optional Linux desktop source and installer.
 - Private hosting profiles excluded; PANEL_TENANT explicitly rejected.
+- Internal support routes, reserved namespaces and session partitioning excluded;
+  the standalone edition keeps all authorized conversations in the general view.
 - Dependency licenses and notices retained in THIRD_PARTY.md.
 - Exact source manifest verified before publication.
 - Historical initial-preview results (2026-10-19, not current-release totals):

@@ -1,8 +1,9 @@
 import { readBounded } from './artifact-zip.mjs?v=1';
 import { imageZoom } from './artifact-image-zoom.mjs?v=1';
 
-const limits = { pdf: 24 * 1024 * 1024, xlsx: 8 * 1024 * 1024, docx: 2 * 1024 * 1024 };
+const limits = { pdf: 24 * 1024 * 1024, xlsx: 8 * 1024 * 1024, docx: 2 * 1024 * 1024, html: 2 * 1024 * 1024 };
 const isMedia = kind => kind === 'image' || kind === 'video';
+const previewEndpoint = kind => isMedia(kind) ? '/api/artifact-media' : kind === 'html' ? '/api/artifact-html' : null;
 const ROWS_PER_VIEW = 60, COLS_PER_VIEW = 32;
 const create = (tag, cls, text) => {
   const el = document.createElement(tag);
@@ -28,8 +29,8 @@ export function closePreview(restoreFocus = false) {
     if(opener?.isConnected&&opener.getClientRects().length)opener.focus({preventScroll:true});
   }
 }
-export function closeMediaIfStale(sessionId, ids) {
-  if(current?.mediaSelection&&(sessionId!==current.mediaSelection.sessionId||!ids.includes(current.mediaSelection.id)))closePreview(true);
+export function closeArtifactIfStale(sessionId, ids) {
+  if(current?.scopedSelection&&(sessionId!==current.scopedSelection.sessionId||!ids.includes(current.scopedSelection.id)))closePreview(true);
 }
 function updateFrame(dialog) {
   const view = window.visualViewport;
@@ -43,19 +44,20 @@ function notice(item, text, error = false) {
   item.status.textContent = text;
   item.status.classList.toggle('av-error',error);
 }
-const kindName = kind => ({pdf:'PDF',docx:'Word',xlsx:'Excel',image:'Imagen',video:'Vídeo'})[kind];
-const regionLabel = kind => ({pdf:'Página del PDF',docx:'Texto del Word',xlsx:'Celdas de la hoja',image:'Vista de la imagen',video:'Reproductor de vídeo'})[kind];
+const kindName = kind => ({pdf:'PDF',docx:'Word',xlsx:'Excel',image:'Imagen',video:'Vídeo',html:'HTML'})[kind];
+const regionLabel = kind => ({pdf:'Página del PDF',docx:'Texto del Word',xlsx:'Celdas de la hoja',image:'Vista de la imagen',video:'Reproductor de vídeo',html:'Contenido del HTML'})[kind];
 function newFrame(title, kind, link, filename, opener) {
   const controller = new AbortController();
   const dialog = create('dialog','av-dialog'); dialog.id='hub-artifact-viewer';
   if(isMedia(kind))dialog.classList.add('av-media-dialog');
+  if(kind==='html')dialog.classList.add('av-html-dialog');
   dialog.setAttribute('aria-labelledby','av-title');
   const header = create('header','av-header'), identity = create('div','av-identity');
   const name = create('h2',null,title); name.id='av-title'; name.title=title;
   identity.append(create('small','av-eyebrow',kindName(kind)+' · Solo lectura'),name);
   const download = create('a','av-control av-download','Descargar');
   download.href=link; download.download=filename; download.referrerPolicy='no-referrer'; download.setAttribute('aria-label','Descargar el original');
-  const dismiss = button(isMedia(kind)?'← Chat':'×','Cerrar vista previa',()=>closePreview(true));
+  const dismiss = button(previewEndpoint(kind)?'← Chat':'×','Cerrar vista previa',()=>closePreview(true));
   dismiss.classList.add('av-close'); dismiss.autofocus=true;
   header.append(identity,download,dismiss);
   const tools=create('div','av-tools'); tools.hidden=true;
@@ -81,13 +83,14 @@ export async function openPreview(artifact, selection, kind, opener = document.a
   closePreview();
   const filename=String(artifact.fileName || artifact.title || ('archivo.'+kind)).slice(0,180);
   const query=new URLSearchParams({agent:selection.agent,key:selection.key,sessionId:selection.sessionId,id:artifact.id});
-  const mediaLink=isMedia(kind)?'/api/artifact-media?'+query:null;
-  if(mediaLink)query.delete('sessionId'); // Preserve the original download permission of Entregables.
+  const endpoint=previewEndpoint(kind), source=endpoint?endpoint+'?'+query:null;
+  if(source)query.delete('sessionId'); // Preserve Entregables' original download permission.
   const link='/api/artifact-download?'+query;
   const item=newFrame(filename,kind,link,filename,opener);
-  if(mediaLink){item.mediaSelection={id:artifact.id,sessionId:selection.sessionId};return showMedia(item,artifact,mediaLink,kind);}
+  if(source)item.scopedSelection={id:artifact.id,sessionId:selection.sessionId};
+  if(isMedia(kind))return showMedia(item,artifact,source,kind);
   if(kind==='docx'&&word){showWord(item,word);return;}
-  return renderFile(item,artifact,link,kind);
+  return renderFile(item,artifact,source||link,kind);
 }
 
 // A thumbnail keeps its existing authorized source; this does not resolve new file paths.
@@ -109,10 +112,12 @@ export function renderWorkFile(artifact, link, kind, parts, signal) {
   const item={...parts,signal,fromWork:true,active:()=>!signal.aborted&&parts.scroll.isConnected};
   parts.scroll.setAttribute('aria-label',regionLabel(kind));
   signal.addEventListener('abort',()=>item.dispose?.(),{once:true});
-  if(isMedia(kind)){
+  const endpoint=previewEndpoint(kind);
+  if(endpoint){
     const url=new URL(link,location.href);
     if(url.origin!==location.origin||url.pathname!=='/api/artifact-download'||!url.searchParams.get('sessionId'))throw Error('Archivo no disponible');
-    return showMedia(item,artifact,'/api/artifact-media'+url.search,kind);
+    link=endpoint+url.search;
+    if(isMedia(kind))return showMedia(item,artifact,link,kind);
   }
   return renderFile(item,artifact,link,kind);
 }
@@ -185,7 +190,7 @@ async function renderFile(item, artifact, link, kind) {
       if(!item.active())return;
       const unavailable=[401,403,404,409].includes(response.status);
       if(unavailable){item.download.hidden=true;item.onUnavailable?.();}
-      notice(item,unavailable?'Este archivo ya no está disponible en la conversación.':'No se pudo cargar el archivo. Puedes probar a descargarlo.',true);return;
+      notice(item,unavailable?'Este archivo ya no está disponible en la conversación.':response.status===413?limitMessage:'No se pudo cargar el archivo. Puedes probar a descargarlo.',true);return;
     }
     const size=response.headers.get('content-length');
     const length=size!==null && !response.headers.get('content-encoding') ? Number(size) : null;
@@ -200,6 +205,13 @@ async function renderFile(item, artifact, link, kind) {
     } else if(kind==='docx') {
       const {readWord}=await import('./artifact-word.mjs?v=1');
       const document=await readWord(data);if(item.active())showWord(item,document);
+    } else if(kind==='html') {
+      const {readHtml}=await import('./artifact-html.mjs?v=1');
+      signal.throwIfAborted();if(!item.active())return;
+      const article=readHtml(data,document);
+      if(!article){notice(item,'El HTML no tiene contenido estático para mostrar. Puedes descargar el original.',true);return;}
+      item.scroll.replaceChildren(article);
+      notice(item,'Vista de lectura · sin scripts, formularios ni recursos externos.');
     } else {
       const {openWorkbook}=await import('./artifact-workbook.mjs?v=1');
       signal.throwIfAborted();

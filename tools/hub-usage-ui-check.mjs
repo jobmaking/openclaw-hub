@@ -33,10 +33,10 @@ try {
  );
  await sleep(80);
  check('initial inline quota fetch',await ev('calls.length===1'));
- await ev("q('ctx-meter').classList.remove('hidden');q('ctx-text').textContent='Ctx · 24% usado';q('ctx-fill').style.width='24%';q('chat-title').textContent='Conversación de prueba';q('model-controls').classList.remove('hidden');for(const [id,text] of [['provider-select','OpenAI'],['model-select','GPT'],['effort-select','Medio']])q(id).add(new Option(text,text));");
+ await ev("q('ctx-meter').classList.remove('hidden');q('ctx-text').textContent='Ctx · 24% usado';q('ctx-short').textContent='Ctx · 24%';q('ctx-fill').style.width='24%';q('chat-title').textContent='Conversación de prueba';q('model-controls').classList.remove('hidden');for(const [id,text] of [['provider-select','OpenAI'],['model-select','GPT'],['effort-select','Medio']])q(id).add(new Option(text,text));");
  for(const [width,height] of [[1440,1000],[320,568],[390,844],[844,390]]){
   await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width<900});await sleep(300);
-  check('inline bars and human labels '+width,await ev("q('usage-summary').textContent.includes('5 h · 70 % restante')&&q('usage-summary').textContent.includes('Semana · 95 % restante')&&q('usage-summary').querySelectorAll('.usage-track').length===2"));
+  check('inline bars and human labels '+width,await ev("(() => {const a=[...q('usage-summary').querySelectorAll('.usage-mini')];return a.length===2 && a[0].textContent==='5 h · 70%' && a[1].textContent==='Semana · 95%' && a[0].getAttribute('aria-label')==='5 h: 70 % restante' && a[1].getAttribute('aria-label')==='Semana: 95 % restante' && q('usage-summary').querySelectorAll('.usage-track').length===2})()"));
   check('compact row no overflow '+width,await ev("(()=>{const r=document.querySelector('.session-meters').getBoundingClientRect();return q('ctx-meter').getBoundingClientRect().width>0&&r.height<=46&&document.elementFromPoint(q('btn-usage').getBoundingClientRect().x+10,r.y+22)?.closest('#btn-usage')&&r.right<=innerWidth&&q('btn-usage').getBoundingClientRect().right<=innerWidth&&document.documentElement.scrollWidth<=innerWidth})()"));
   const inline=await send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,'inline-'+width+'.png'),Buffer.from(inline.result.data,'base64'));
   await click('btn-usage');await sleep(80);
@@ -81,10 +81,10 @@ try {
  await click('usage-close');
  for(const state of ['loading','unsupported','unavailable','refreshing','empty','nulls','error']){
   await ev("fixture=()=>{const d=originalFixture();d.subscription={status:'"+(['empty','nulls'].includes(state)?'ready':state)+"',windows:"+(state==='nulls'?"[{usedPercent:null},{usedPercent:'0'},{usedPercent:-1},{usedPercent:101}]":"[]")+"};return d};mode='"+(state==='loading'?'delay':state==='error'?'fail':'ok')+"';ctx.key+='absent';HubUsage.sync()");await sleep(70);
-  await ev("HubUsage.sync();q('ctx-text').textContent='Ctx · 19% usado';q('ctx-fill').style.width='19%'");
+  await ev("HubUsage.sync();q('ctx-text').textContent='Ctx · 19% usado';q('ctx-short').textContent='Ctx · 19%';q('ctx-fill').style.width='19%'");
   for(const [width,height] of [[1440,1000],[390,844]]){
    await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:width===390});await sleep(400);
-   check('context only '+state+' '+width,await ev("(()=>{const r=document.querySelector('.session-meters').getBoundingClientRect();return q('btn-usage').hidden&&getComputedStyle(q('btn-usage')).display==='none'&&!q('usage-summary').textContent&&!q('usage-dialog').open&&q('ctx-meter').getBoundingClientRect().width>0&&document.elementFromPoint(q('ctx-text').getBoundingClientRect().x+4,q('ctx-text').getBoundingClientRect().y+4)===q('ctx-text')&&r.height>=30&&r.height<=40&&document.documentElement.scrollWidth<=innerWidth})()"));
+   check('context only '+state+' '+width,await ev("(()=>{const r=document.querySelector('.session-meters').getBoundingClientRect();return q('btn-usage').hidden&&getComputedStyle(q('btn-usage')).display==='none'&&!q('usage-summary').textContent&&!q('usage-dialog').open&&q('ctx-meter').getBoundingClientRect().width>0&&[q('ctx-text'),q('ctx-short')].some(t=>{const b=t.getBoundingClientRect();return b.width>0&&t.textContent.includes('19%')&&document.elementFromPoint(b.x+4,b.y+4)===t})&&r.height>=30&&r.height<=40&&document.documentElement.scrollWidth<=innerWidth})()"));
    if(state==='unsupported'){const shot=await send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,'context-only-'+width+'.png'),Buffer.from(shot.result.data,'base64'));}
   }
  }
@@ -143,7 +143,7 @@ try {
  await ev("q('ctx-meter').classList.remove('hidden')");await sleep(40);
  for(const [width,height] of [[390,844],[320,568]]){
   await send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:true});await sleep(320);
-  await ev("q('ctx-text').textContent='Ctx · 19% usado';q('ctx-fill').style.width='19%'");await sleep(80);
+  await ev("q('ctx-text').textContent='Ctx · 19% usado';q('ctx-short').textContent='Ctx · 19%';q('ctx-fill').style.width='19%'");await sleep(80);
   check('credit-only indicator fits '+width,await ev("(()=>{const r=document.querySelector('.session-meters').getBoundingClientRect(),c=q('usage-credit-only').getBoundingClientRect();return !q('usage-credit-only').hidden&&c.width>0&&c.right<=innerWidth&&c.top>=r.top&&c.bottom<=r.bottom&&r.height>=30&&r.height<=52&&document.documentElement.scrollWidth<=innerWidth&&getComputedStyle(q('usage-credit-only')).display!=='none'})()"));
   const shot=await send('Page.captureScreenshot',{format:'png'});fs.writeFileSync(path.join(out,'credit-only-'+width+'.png'),Buffer.from(shot.result.data,'base64'));
  }

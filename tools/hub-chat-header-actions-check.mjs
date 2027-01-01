@@ -204,7 +204,7 @@ app.get('/api/work-inbox', (req, res) => {
       sizeBytes: 2048, downloadSupported: true, download: { mode: 'bytes' } },
     canDownload: true, updatedAt: Date.now() - 120000,
   }];
-  res.json({ deliveries: delivery, following: [], active: [], updatedAt: Date.now() });
+  res.json({ deliveries: delivery, following: [], active: [], updatedAt: Date.now(), windowDays: 7, more: false });
 });
 app.get('/api/work-inbox/session', (req, res) => res.json({ sessionId, messages: historyMessages }));
 app.get('/api/skill-proposals', (req, res) => {
@@ -558,13 +558,13 @@ async function assertDisclosure(page, label, options = {}) {
   const docLabel = shortcut(snap.doc.shortText);
   const skillLabel = shortcut(snap.skill.shortText);
   check(label + ': Work keeps a short visible label', workLabel.short && /^(work|trabajo|mi trabajo)\b/i.test(workLabel.text), workLabel);
-  if (options.doc !== false) check(label + ': Doc keeps a short visible label', docLabel.short && /^(doc|documento|editar documento)\b/i.test(docLabel.text), docLabel);
+  if (options.doc !== false) check(label + ': Doc keeps a short visible label', docLabel.short && /^(doc|documento|documentos|editar documento)\b/i.test(docLabel.text), docLabel);
   if (options.skill !== false) check(label + ': Skill keeps a short visible label', skillLabel.short && skillLabel.text.length > 0, skillLabel);
 
   check(label + ': Work accessible name starts with Work + description',
     /^(work|trabajo|mi trabajo)\b/i.test(snap.work.accessible) && snap.work.accessible.length > 12, snap.work.accessible);
   if (options.doc !== false) check(label + ': Doc accessible name starts with Doc + description',
-    /^(doc|documento|editar documento)\b/i.test(snap.doc.accessible) && snap.doc.accessible.length > 12, snap.doc.accessible);
+    /^(doc|documento|documentos|editar documento)\b/i.test(snap.doc.accessible) && snap.doc.accessible.length > 12, snap.doc.accessible);
   if (options.skill !== false) check(label + ': Skill accessible name starts with Skill + description',
     /^(skill|skills|habilidad|habilidades)\b/i.test(snap.skill.accessible) && snap.skill.accessible.length > 12, snap.skill.accessible);
 
@@ -755,73 +755,79 @@ async function assertDraftAndChat(page, label, draft) {
 }
 
 async function assertModelInSidebar(page, label, options = {}) {
-  let snap = await snapshot(page);
-  check(label + ': #hub-chat-model lives in #sidebar, not in the header/disclosure',
-    snap.model.present && snap.model.inSidebar && !snap.model.inMenu && !snap.model.inHeader, snap.model);
-
-  if (options.mobile) {
-    if (options.compact) {
-      await closeActionsEscape(page);
-    }
-    const navOpen = await page.evaluate(() => document.body.classList.contains('nav-open'));
-    if (!navOpen) {
-      const menuButton = await geometry(page, '#btn-menu');
-      check(label + ': #btn-menu is a visible 44px drawer opener', menuButton.visible && menuButton.height >= 43.5, menuButton);
-      await clickCenter(page, '#btn-menu');
-      await page.waitForFunction(() => document.body.classList.contains('nav-open'), null, { timeout: 3000 }).catch(() => {});
-      await settle(page);
-    }
-    await page.locator('#hub-chat-model').scrollIntoViewIfNeeded().catch(() => {});
-    await page.waitForTimeout(80);
-  }
-
-  const model = await geometry(page, '#hub-chat-model');
-  check(label + ': #hub-chat-model is visible and touchable where model data exists',
-    model.present && model.visible && model.height >= 43.5 && (!options.compact || model.inViewport), model);
-
-  await clickCenter(page, '#hub-chat-model');
-  await page.waitForFunction(() => document.querySelector('#session-overview')?.classList.contains('expanded')
-    || document.querySelector('#model-controls')?.getClientRects().length > 0, null, { timeout: 5000 }).catch(() => {});
-  await page.waitForFunction(() => !document.body.classList.contains('nav-open'), null, { timeout: 3000 }).catch(() => {});
-  if (!await visible(page, '#model-controls') && await visible(page, '#model-summary')) {
-    await page.locator('#model-summary').click({ timeout: 3000 }).catch(async () => clickCenter(page, '#model-summary'));
-    await page.waitForTimeout(160);
-  }
-  await settle(page);
-  const controls = await page.evaluate(() => {
-    const overview = document.querySelector('#session-overview');
-    const menu = document.querySelector('#hub-chat-actions');
-    const summary = document.querySelector('#model-summary');
-    const modelControls = document.querySelector('#model-controls');
+  const state = await page.evaluate(() => {
+    const visible = node => {
+      if (!node) return false;
+      const style = getComputedStyle(node);
+      return style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) !== 0
+        && node.getClientRects().length > 0 && node.getBoundingClientRect().width > 0;
+    };
+    const app = document.getElementById('app'), header = document.getElementById('chat-header');
+    const menu = document.getElementById('hub-chat-actions'), overview = document.getElementById('session-overview');
+    const summary = document.getElementById('model-summary'), toggle = document.getElementById('btn-session-overview');
+    const ctx = document.getElementById('ctx-compact');
     return {
-      expanded: overview?.classList.contains('expanded') === true,
-      inMenu: !!overview && !!menu && menu.contains(overview),
-      navOpen: document.body.classList.contains('nav-open'),
-      mainVisibility: getComputedStyle(document.querySelector('#main')).visibility,
-      overviewRect: overview ? (() => { const box = overview.getBoundingClientRect(); return { width: box.width, height: box.height }; })() : null,
-      summaryVisible: !!summary && summary.getClientRects().length > 0,
-      summaryExpanded: summary?.getAttribute('aria-expanded') || null,
-      modelControlsClass: modelControls?.className || '',
-      modelControlsHidden: !!modelControls?.hidden,
-      modelControlsDisplay: modelControls ? getComputedStyle(modelControls).display : null,
-      controls: ['provider-select', 'model-select', 'effort-select'].map(id => {
-        const node = document.getElementById(id);
-        return { id, present: !!node, inside: !!node && !!overview?.contains(node),
-          visible: !!node && node.getClientRects().length > 0 };
-      }),
+      compact: !!app?.classList.contains('viewport-compact'),
+      summary: { present: !!summary, visible: visible(summary), inOverview: !!summary && !!overview?.contains(summary),
+        inMenu: !!summary && !!menu?.contains(summary), inHeader: !!summary && !!header?.contains(summary) },
+      overview: { expanded: !!overview?.classList.contains('expanded'), visible: visible(overview) },
+      toggle: { present: !!toggle, visible: visible(toggle) },
+      ctx: { present: !!ctx, visible: visible(ctx), text: ctx?.textContent || '' },
+      legacy: !!document.getElementById('hub-chat-model'),
     };
   });
-  check(label + ': #hub-chat-model exposes the existing provider/model/effort controls',
-    controls.expanded && !controls.inMenu && controls.controls.every(control => control.present && control.inside && control.visible), controls);
-  if (!controls.controls.every(control => control.visible)) await shot(page, label + '-model-controls-failure');
-  const provider = await geometry(page, '#provider-select');
-  check(label + ': model controls remain reachable in the current visual viewport',
-    provider.present && provider.visible && (!options.compact || provider.inViewport), provider);
-  if (options.compact) {
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(100);
+  check(label + ': model controls stay separate from Work/Doc/Skill disclosure',
+    !state.legacy && !state.summary.inMenu && !state.summary.inHeader, state);
+
+  let openedBy = null;
+  if (state.summary.visible) {
+    const summary = await geometry(page, '#model-summary');
+    check(label + ': model summary is visible and touchable in the session overview',
+      summary.present && summary.visible && summary.height >= 43.5 && (!options.compact || summary.inViewport), summary);
+    await clickCenter(page, '#model-summary');
+    openedBy = 'summary';
+  } else if (state.toggle.visible) {
+    const toggle = await geometry(page, '#btn-session-overview');
+    check(label + ': overview toggle is visible and touchable',
+      toggle.present && toggle.visible && toggle.height >= 43.5 && (!options.compact || toggle.inViewport), toggle);
+    await clickCenter(page, '#btn-session-overview');
+    openedBy = 'toggle';
+    await page.waitForFunction(() => document.querySelector('#session-overview')?.classList.contains('expanded'), null, { timeout: 4000 }).catch(() => {});
+  } else if (options.compact) {
+    check(label + ': compact keyboard folds model metadata and keeps the context summary',
+      !state.summary.visible && (state.ctx.visible || state.overview.visible || !state.ctx.present), state);
+  } else {
+    check(label + ': model controls remain reachable', false, state);
   }
-  return snap;
+
+  if (openedBy) {
+    await page.waitForFunction(() => document.querySelector('#model-controls')?.classList.contains('expanded')
+      || document.querySelector('#model-controls')?.getClientRects().length > 0, null, { timeout: 4000 }).catch(() => {});
+    if (!await visible(page, '#model-controls') && await visible(page, '#model-summary')) {
+      await page.locator('#model-summary').click().catch(() => {});
+    }
+    await settle(page);
+    const controls = await page.evaluate(() => {
+      const overview = document.querySelector('#session-overview');
+      const menu = document.querySelector('#hub-chat-actions');
+      const summary = document.querySelector('#model-summary');
+      const modelControls = document.querySelector('#model-controls');
+      return {
+        expanded: overview?.classList.contains('expanded') === true || modelControls?.classList.contains('expanded') === true,
+        inMenu: !!overview && !!menu && menu.contains(overview),
+        summaryVisible: !!summary && summary.getClientRects().length > 0,
+        controls: ['provider-select', 'model-select', 'effort-select'].map(id => {
+          const node = document.getElementById(id);
+          return { id, present: !!node, inside: !!node && !!overview?.contains(node),
+            visible: !!node && node.getClientRects().length > 0 };
+        }),
+      };
+    });
+    check(label + ': model controls expose provider/model/effort outside the disclosure',
+      controls.expanded && !controls.inMenu && controls.controls.every(control => control.present && control.inside && control.visible), controls);
+    if (openedBy === 'summary' && await visible(page, '#model-summary')) await page.locator('#model-summary').click().catch(() => {});
+    if (openedBy === 'toggle' && await visible(page, '#btn-session-overview')) await page.locator('#btn-session-overview').click().catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -865,8 +871,9 @@ try {
     await assertDraftAndChat(page, 'desktop Work open', draft);
     const focusInside = await page.evaluate(() => document.querySelector('#work-inbox').contains(document.activeElement));
     check('desktop: work inbox moves focus inside the dialog', focusInside);
+    await page.waitForFunction(() => /Informe\s*sintético\.pdf/.test(document.querySelector('#work-inbox')?.innerText || ''), null, { timeout: 5000 }).catch(() => {});
     const delivery = await page.locator('#work-inbox').innerText().catch(() => '');
-    check('desktop: work inbox renders its synthetic delivery', /Informe sintético\.pdf/.test(delivery), delivery.slice(0, 200));
+    check('desktop: work inbox renders its synthetic delivery', /Informe\s*sintético\.pdf/.test(delivery), delivery.slice(0, 300));
     await clickCenter(page, '#work-close');
     await page.waitForFunction(() => document.querySelector('#work-inbox')?.open === false, null, { timeout: 5000 }).catch(() => {});
     await restoreMenuFocus(page, 'desktop Work close');

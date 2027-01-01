@@ -12,6 +12,7 @@ const root=path.resolve(__dirname,'..');
 const keep=Boolean(process.env.HUB_VIEWER_EVIDENCE);
 const linux=process.argv.includes('--electron'), pc=process.argv.includes('--pc'), pdfOnly=process.argv.includes('--pdf-only'), wordOnly=process.argv.includes('--word'), work=process.argv.includes('--work'), appMode=process.argv.includes('--standalone');
 const zoom=process.argv.includes('--zoom');
+const html=process.argv.includes('--html');
 const media=zoom||process.argv.includes('--media')||process.env.HUB_FIXTURE_MEDIA==='1';
 const proxyNames=['NODE_USE_ENV_PROXY','HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','http_proxy','https_proxy','all_proxy'];
 function cleanEnv(extra={}){
@@ -31,6 +32,80 @@ const check=(title,ok)=>{assert.ok(ok,title);checks++;console.log('PASS '+title)
 async function until(fn,label,ms=7000){let e;for(const end=Date.now()+ms;Date.now()<end;){try{const x=await fn();if(x)return x;}catch(err){e=err;}await pause(45);}throw Error(label+(e?' · '+e.message:''));}
 async function port(){const s=net.createServer();s.listen(0,'127.0.0.1');await once(s,'listening');const p=s.address().port;await new Promise(r=>s.close(r));return p;}
 async function stop(p){if(!p||p.exitCode!==null||p.signalCode!==null)return;const done=once(p,'exit');p.kill();await Promise.race([done,pause(1400)]);if(p.exitCode===null&&p.signalCode===null){p.kill('SIGKILL');await done;}}
+
+const htmlNames={main:'Informe HTML de ensayo.html',work:'Informe HTML de otro agente.HTM',empty:'Página sin texto.html'};
+async function htmlFixtures(){
+  const picture='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lD2AAAAAASUVORK5CYII=';
+  const columns=['Lunes','Martes','Miércoles','Jueves','Viernes','Sábado','Domingo'];
+  const common='<p>Resumen de coordinación, con <strong>títulos y tablas</strong>.</p><h2>Plan semanal</h2><ul><li>Revisar las entregas</li></ul>'+
+    '<table><caption>Semana de ejemplo</caption><thead><tr>'+columns.map(x=>'<th scope="col">'+x+'</th>').join('')+'</tr></thead><tbody><tr>'+columns.map((_,i)=>'<td>Actividad '+(i+1)+'</td>').join('')+'</tr></tbody></table>'+
+    '<figure><img src="data:image/png;base64,'+picture+'" alt="Muestra integrada"><figcaption>Imagen incluida en el archivo</figcaption></figure>'+
+    '<p><a href="/fixture-not-requested-link">Referencia del documento</a></p><img src="/fixture-not-requested-picture" alt="Imagen aparte">'+
+    '<div hidden>Bloque oculto</div><form><label>Formulario de ejemplo</label><input></form>';
+  await fs.writeFile(path.join(directory,htmlNames.main),'<!doctype html><html><head><title>Título fuente</title><link rel="stylesheet" href="/fixture-not-requested-sheet"><style>p{color:navy}</style><script type="application/json">{"demo":"datos de ejemplo"}</script></head><body><article><h1>Informe de coordinación</h1>'+common+'</article></body></html>');
+  await fs.writeFile(path.join(directory,htmlNames.work),'<h1>Informe del otro agente</h1>'+common);
+  await fs.writeFile(path.join(directory,htmlNames.empty),'<!doctype html><title>Página sin texto</title><main></main>');
+}
+
+async function htmlSuite(press){
+  const initial=await page.evaluate(()=>[state.agent,state.current]);
+  const draft='Borrador que no debe cambiar al leer HTML';
+  const requests=[];
+  page.on('request',r=>requests.push(new URL(r.url()).pathname));
+  const dialog=page.locator('#hub-artifact-viewer'), reader=page.locator('#work-reader');
+  const summary=page.locator('#hub-artifacts > summary');
+  await page.locator('#input').fill(draft);await page.locator('#input').blur();
+  check('HTML preview requires explicit opening and does not fetch itself in the background',!requests.includes('/artifact-html.mjs')&&!requests.includes('/api/artifact-html'));
+  if(!await summary.evaluate(e=>e.parentElement.open))await press(summary);
+  const opener=page.getByRole('button',{name:'Ver HTML: '+htmlNames.main,exact:true});
+  check('Entregables lists the HTML with a distinct view and download',await opener.isVisible()&&await page.getByRole('link',{name:'Descargar '+htmlNames.main,exact:true}).isVisible());
+  async function read(view, heading){
+    await view.getByRole('heading',{name:heading,exact:true}).waitFor();
+    check('headings, data table and Spanish text remain readable',await view.getByRole('table',{name:'Semana de ejemplo'}).isVisible()&&await view.getByText('Miércoles',{exact:true}).isVisible());
+    await until(()=>view.getByRole('img',{name:'Muestra integrada'}).evaluate(e=>e.complete&&e.naturalWidth>0),'embedded raster decodes');
+    check('only safe local raster and inert links are rendered',await view.locator('.av-html').evaluate(e=>e.querySelectorAll('img').length===1&&e.querySelector('img').src.startsWith('data:image/png;')&&
+      !e.querySelector('a,form,button,input,iframe,style,script,object,link,meta,[id],[style],[srcset]')&&e.textContent.includes('Referencia del documento')&&!e.textContent.includes('Formulario de ejemplo')&&!e.textContent.includes('Bloque oculto')));
+    check('layout fits the viewer and the table has its own scroll',await view.locator('.av-html-table').evaluate(e=>{
+      const body=e.closest('.av-scroll,.work-reader-body'), box=e.getBoundingClientRect(), r=body.getBoundingClientRect();
+      return box.x>=r.x&&box.right<=r.right+.5&&body.scrollWidth<=body.clientWidth+1&&getComputedStyle(e).overflowX==='auto';
+    }));
+    check('the preview explains its read-only limits',await view.getByText('Vista de lectura · sin scripts, formularios ni recursos externos.').isVisible());
+  }
+  async function download(node,name){
+    const expected=await fs.readFile(path.join(directory,name));
+    if(linux){
+      await press(node);return (await until(()=>fs.readFile(path.join(directory,'native',name)),'original downloaded in Linux',9000)).equals(expected);
+    }
+    const event=page.waitForEvent('download');await press(node);const file=await event;
+    return file.suggestedFilename()===name&&(await fs.readFile(await file.path())).equals(expected);
+  }
+  await press(opener);await read(dialog,'Informe de coordinación');
+  const close=dialog.getByRole('button',{name:'Cerrar vista previa'}), original=dialog.getByRole('link',{name:'Descargar el original'});
+  check('return and download keep a 44 px hit target',await close.evaluate(btn=>[btn,btn.previousElementSibling].every(e=>{
+    const r=e.getBoundingClientRect();return r.width>=44&&r.height>=44&&r.right<=innerWidth&&e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+  })));
+  if(keep)await page.screenshot({path:path.join(directory,'html-chat.png')});
+  check('Entregables downloads the original HTML without navigation',await download(original,htmlNames.main)&&page.url()===origin+'/');
+  await press(close);await dialog.waitFor({state:'hidden'});
+  check('chat returns to the same HTML row and draft',await opener.evaluate(e=>e===document.activeElement)&&await page.locator('#input').inputValue()===draft);
+  await press(page.getByRole('button',{name:'Ver HTML: '+htmlNames.empty,exact:true}));
+  await dialog.getByText('El HTML no tiene contenido estático para mostrar. Puedes descargar el original.').waitFor();
+  check('an empty page explains the fallback and still offers the original',await original.isVisible());
+  await press(close);await dialog.waitFor({state:'hidden'});
+  await press('#hub-chat-more');await press('#btn-pending-questions');await press('#work-tab-review');
+  const search=page.locator('#work-search');await search.fill('informe html');await search.blur();
+  const workRow=page.locator('#work-list').getByRole('button',{name:/^Ver HTML · Informe HTML de otro agente[.]HTM/});
+  await press(workRow);await read(reader,'Informe del otro agente');
+  await press('#work-reader-options-button');
+  check('Work downloads the correct other-agent .HTM, byte for byte',await download(reader.getByRole('link',{name:'Descargar original'}),htmlNames.work));
+  if(keep)await page.screenshot({path:path.join(directory,'html-work.png')});
+  await press('#work-reader-back');await reader.waitFor({state:'hidden'});
+  check('Work retains the search and exact row focus',await search.inputValue()==='informe html'&&await workRow.evaluate(e=>e===document.activeElement));
+  await press('#work-close');await page.locator('#work-inbox').waitFor({state:'hidden'});
+  check('reads do not change the chat or make calls to the HTML dependencies',JSON.stringify(initial)===JSON.stringify(await page.evaluate(()=>[state.agent,state.current]))&&
+    await page.locator('#input').inputValue()===draft&&!requests.some(x=>x.startsWith('/fixture-not-requested-'))&&!outside.length&&!errors.length&&page.url()===origin+'/');
+  console.log('RESULT '+checks+' PASS · HTML · '+(linux?'Electron Linux':pc?'Chrome PC':'Chrome móvil emulado'));
+}
 
 // Opt-in multimedia suite. It never runs under the historical PDF/Word flags,
 // so the older checks keep their exact fixtures and expectations.
@@ -497,9 +572,10 @@ async function zoomSuite(press){
 (async()=>{
   directory=await fs.mkdtemp(path.join(os.tmpdir(),'hub-readonly-viewer-'));
   execFileSync('python3',[path.join(root,'tools/hub-artifact-viewer-fixtures.py'),directory,...(media?['--media']:[])]);
+  if(html)await htmlFixtures();
   const httpPort=await port(); origin='http://127.0.0.1:'+httpPort;
   service=spawn(process.execPath,[path.join(root,'tools/hub-documents-preview.cjs'),String(httpPort),path.join(directory,'data')],
-    {env:cleanEnv({HUB_FIXTURE_PREVIEWS:directory,...(work||media?{HUB_FIXTURE_WORK:'1'}:{}),...(media?{HUB_FIXTURE_MEDIA:'1'}:{}),...(zoom?{HUB_FIXTURE_IMAGE_ZOOM:'1'}:{})}),stdio:['ignore','pipe','pipe']});
+    {env:cleanEnv({HUB_FIXTURE_PREVIEWS:directory,...(work||media?{HUB_FIXTURE_WORK:'1'}:{}),...(media?{HUB_FIXTURE_MEDIA:'1'}:{}),...(zoom?{HUB_FIXTURE_IMAGE_ZOOM:'1'}:{}),...(html?{HUB_FIXTURE_HTML:'1'}:{})}),stdio:['ignore','pipe','pipe']});
   service.stderr.on('data',data=>log.push(String(data).trim().slice(0,350)));
   await until(async()=> (await fetch(origin+'/healthz')).ok,'fixture server did not start');
   if(linux){
@@ -557,6 +633,7 @@ async function zoomSuite(press){
     await finger.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
     await finger.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
   }
+  if(html){await htmlSuite(press);return;}
   if(zoom){await zoomSuite(press);return;}
   if(media){await mediaSuite();return;}
   if(work){
@@ -1135,10 +1212,15 @@ async function zoomSuite(press){
   await page.waitForFunction(w=>document.querySelector('#hub-artifact-viewer canvas')?.clientWidth>w,width);
   check('PDF zoom changes the canvas and leaves a reachable Download and Close',await controlsFit());
   if(!linux){
-    const cdp=await context.newCDPSession(page);
-    await cdp.send('Emulation.setDeviceMetricsOverride',{width:820,height:360,deviceScaleFactor:1,mobile:true,screenOrientation:{type:'landscapePrimary',angle:90}});
-    await page.waitForFunction(()=>innerWidth===820&&document.querySelector('#hub-artifact-viewer').clientHeight===360);
-    check('landscape mobile keeps a readable scroll area',await controlsFit()&&await dialog.locator('.av-scroll').evaluate(e=>e.clientHeight>=210));
+    // A mouse viewport keeps the 28px dialog inset and two 1px borders.
+    // Mobile device metrics alone do not turn a fine pointer into a touch device.
+    if(pc) await page.setViewportSize({width:820,height:360});
+    else {
+      const cdp=await context.newCDPSession(page);
+      await cdp.send('Emulation.setDeviceMetricsOverride',{width:820,height:360,deviceScaleFactor:1,mobile:true,screenOrientation:{type:'landscapePrimary',angle:90}});
+    }
+    await page.waitForFunction(h=>innerWidth===820&&innerHeight===360&&document.querySelector('#hub-artifact-viewer').clientHeight===h,pc?330:360);
+    check((pc?'short desktop':'landscape mobile')+' keeps a readable scroll area',await controlsFit()&&await dialog.locator('.av-scroll').evaluate(e=>e.clientHeight>=210));
   }
   if(keep)await page.screenshot({path:path.join(directory,linux?'pdf-linux.png':'pdf-landscape.png')});
   check('PDF download returns identical original bytes',(await download(filenames.pdf)).equals(await fs.readFile(path.join(directory,filenames.pdf))));
@@ -1150,7 +1232,7 @@ async function zoomSuite(press){
   await press(dialog.getByRole('button',{name:'Cerrar vista previa'}));
   check('no posted mutation, navigation or lost draft',await page.locator('#input').inputValue()===draft&&altered.length===0&&page.url()===origin+'/');
   check('no renderer exceptions and no external requests',errors.length===0&&outside.length===0);
-  console.log('RESULT '+checks+' PASS · '+(linux?'Electron Linux installed':'Chromium mobile viewport')+' · loopback fixtures');
+  console.log('RESULT '+checks+' PASS · '+(linux?'Electron Linux installed':pc?'Chromium desktop':'Chromium mobile viewport')+' · loopback fixtures');
 })().catch(async(error)=>{
   console.error(error.stack);if(page)try{console.error(await page.locator('#hub-artifact-viewer').innerText({timeout:350}));}catch{}
   console.error('Renderer',errors,'logs',log.slice(-12));process.exitCode=1;
